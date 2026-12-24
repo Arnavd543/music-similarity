@@ -17,6 +17,7 @@ background task so the API is runnable without cloud credentials.
 from __future__ import annotations
 
 import logging
+import statistics
 import time
 import uuid
 from collections import deque
@@ -46,7 +47,6 @@ app = FastAPI(title="Controllable Multi-Axis Music Search", version="0.1.0")
 # feedback judgments are durable in Qdrant via api/feedback_store.py) ---
 _upload_jobs: dict[str, UploadJobStatus] = {}
 _latencies_ms: deque[float] = deque(maxlen=2000)
-_embedding_cache: dict[str, dict] = {}  # seed_track_id -> vectors, avoids re-hitting Qdrant
 
 
 @app.get("/health")
@@ -131,51 +131,47 @@ def search(req: SearchRequest) -> SearchResponse:
 
 def _process_upload(job_id: str, audio_path: str) -> None:
     """Runs the full ingest pipeline (Demucs -> MERT -> aspect heads -> Qdrant
-    upsert) on one uploaded track. Heavy imports are deferred into this
-    function so `uvicorn api.main:app` starts fast even without GPU deps
-    installed for a pure-search deployment."""
-    from pipeline.demucs_stems import separate_track
+    upsert) on one uploaded track, via the same process_one_track used by
+    deploy/modal_upload.py's Modal path -- one implementation of the
+    demucs+embed sequence instead of two. Heavy imports are deferred into
+    this function so `uvicorn api.main:app` starts fast even without GPU
+    deps installed for a pure-search deployment."""
+    import pandas as pd
+    import torch
+    from demucs.pretrained import get_model
+
+    from pipeline.colab_pipeline import process_one_track
     from pipeline.mert_embed import MertEmbedder
     from pipeline.qdrant_index import get_client, upsert_tracks
     from training.aspect_heads import MultiAspectModel
 
     try:
         _upload_jobs[job_id].status = "processing"
-        track_id = job_id
-        stems_out = PATHS.stems_dir / track_id
-        stems_out.mkdir(parents=True, exist_ok=True)
-
-        from demucs.pretrained import get_model
 
         demucs_model = get_model("htdemucs")
-        separate_track(demucs_model, Path(audio_path), PATHS.stems_dir, device="cpu")
-
+        demucs_model.to("cpu")
+        demucs_model.eval()
         embedder = MertEmbedder()
+        row = process_one_track(Path(audio_path), demucs_model, embedder, PATHS.stems_dir, device="cpu")
+        track_id = row["track_id"]
+
         model = MultiAspectModel()
         # load trained head checkpoints if present
         for aspect, head in model.heads.items():
             ckpt = PATHS.checkpoints_dir / f"{aspect}_head.pt"
             if ckpt.exists():
-                import torch
-
                 head.load_state_dict(torch.load(ckpt, map_location="cpu"))
 
-        import torch
-        import torchaudio
-
-        stem_embeddings = {}
-        for stem_path in stems_out.glob("*.wav"):
-            wav, sr = torchaudio.load(str(stem_path))
-            stem_embeddings[stem_path.stem] = torch.tensor(embedder.embed(wav, sr)).unsqueeze(0)
-
+        stem_embeddings = {
+            stem: torch.tensor(vec, dtype=torch.float32).unsqueeze(0)
+            for stem, vec in row["embeddings"].items()
+        }
         aspect_vectors = model.project_all(stem_embeddings)
 
-        import pandas as pd
-
-        row = {"track_id": track_id}
+        out = {"track_id": track_id}
         for aspect, vec in aspect_vectors.items():
-            row[aspect] = vec.squeeze(0).detach().numpy().tolist()
-        df = pd.DataFrame([row])
+            out[aspect] = vec.squeeze(0).detach().numpy().tolist()
+        df = pd.DataFrame([out])
 
         client = get_client()
         upsert_tracks(client, df)
@@ -302,10 +298,9 @@ def user_weights(user_id: str) -> SliderWeights:
 
 @app.get("/metrics")
 def metrics() -> dict:
-    if not _latencies_ms:
-        return {"p50_ms": None, "p95_ms": None, "n_requests": 0}
-    sorted_lat = sorted(_latencies_ms)
-    n = len(sorted_lat)
-    p50 = sorted_lat[int(n * 0.50)]
-    p95 = sorted_lat[min(n - 1, int(n * 0.95))]
+    n = len(_latencies_ms)
+    if n < 2:
+        return {"p50_ms": None, "p95_ms": None, "n_requests": n}
+    cuts = statistics.quantiles(_latencies_ms, n=100)
+    p50, p95 = cuts[49], cuts[94]
     return {"p50_ms": round(p50, 2), "p95_ms": round(p95, 2), "n_requests": n}

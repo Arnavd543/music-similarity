@@ -23,41 +23,20 @@ def _reliability_matrix(df: pd.DataFrame) -> np.ndarray:
 
 
 def krippendorff_alpha(df: pd.DataFrame, level: str = "ordinal") -> float:
-    """Minimal Krippendorff's alpha implementation for ordinal/interval data
-    (no external dependency). For nominal data pass level='nominal'."""
-    matrix = _reliability_matrix(df)
-    n_items, n_annotators = matrix.shape
+    """Krippendorff's alpha via the `krippendorff` package -- this used to be
+    a hand-rolled O(n^2) Python-loop implementation; replaced so the paper's
+    gold-set filtering statistic runs on a validated implementation instead
+    of one nobody had checked against the reference."""
+    import krippendorff as kd
 
-    def delta(a: float, b: float) -> float:
-        if level == "nominal":
-            return 0.0 if a == b else 1.0
-        return (a - b) ** 2  # interval/ordinal approx
-
-    # Observed disagreement
-    pairs = []
-    for i in range(n_items):
-        row = matrix[i]
-        vals = row[~np.isnan(row)]
-        if len(vals) < 2:
-            continue
-        for a in range(len(vals)):
-            for b in range(a + 1, len(vals)):
-                pairs.append(delta(vals[a], vals[b]))
-    if not pairs:
-        return float("nan")
-    d_o = np.mean(pairs)
-
-    # Expected disagreement over all rated values, pooled
-    all_vals = matrix[~np.isnan(matrix)]
-    exp_pairs = []
-    for a in range(len(all_vals)):
-        for b in range(a + 1, len(all_vals)):
-            exp_pairs.append(delta(all_vals[a], all_vals[b]))
-    d_e = np.mean(exp_pairs) if exp_pairs else float("nan")
-
-    if d_e == 0:
+    matrix = _reliability_matrix(df)  # (items, annotators)
+    try:
+        return float(kd.alpha(reliability_data=matrix.T, level_of_measurement=level))
+    except ValueError:
+        # the package raises when every rating is identical (no variance to
+        # measure agreement over) instead of returning a value -- that's
+        # "perfect agreement" for our purposes
         return 1.0
-    return 1 - d_o / d_e
 
 
 def filter_high_agreement(

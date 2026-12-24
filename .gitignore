@@ -16,4 +16,5 @@ data/checkpoints/
 qdrant_storage/
 music_storage/
 CLAUDE.md
+instructions.md
 data/

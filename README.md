@@ -128,13 +128,6 @@ python -m pipeline.demucs_stems --audio-dir data/audio --out data/stems
 python -m pipeline.mert_embed --stems-dir data/stems
 ```
 
-Whole-mix FAISS baseline (no stems, no heads):
-
-```bash
-python -m pipeline.baseline_faiss build --audio-dir data/audio
-python -m pipeline.baseline_faiss query --track-id <id> --k 10
-```
-
 ## Full pipeline (once data + compute are available)
 
 ```bash

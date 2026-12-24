@@ -13,9 +13,18 @@ for one factor, built by *real* stem manipulation:
                         interlock, walking bass); swapping it independently
                         clashes against the anchor's actual groove regardless
                         of tempo match.
-  - melody-positive:   re-timbre via stem substitution (same MIDI/melodic
-                        line, different instrument sample) or tempo-warp,
-                        keeping melodic content -> positive.
+  - melody-positive:   swap drums/vocals for a different song's drums/vocals,
+                        keep the anchor's bass+other (the melody-carrying
+                        stems per ASPECT_STEM_MAP) intact -> positive should
+                        still sound melodically similar to the anchor.
+                        (Originally tempo-warp-only; replaced July 24 after
+                        a raw-untrained-MERT diagnostic showed 0pt gap over
+                        trained heads -- MERT features are mean-pooled over
+                        time, so tempo-warping barely perturbs them,
+                        regardless of learned disentanglement. Stem
+                        substitution actually changes the measurable
+                        features while still preserving true melodic
+                        content, mirroring the rhythm-positive fix.)
   - timbre-positive:   same instrumentation/sample set, different song
                         section (so pitch/rhythm differ but timbre doesn't).
 
@@ -87,18 +96,21 @@ def build_rhythm_triplet(anchor_id: str, donor_id: str, negative_id: str, diffic
     )
 
 
-def build_melody_triplet(anchor_id: str, negative_id: str, difficulty: str) -> Triplet:
-    tempo_delta = 1.0 + TIER_STRENGTH[difficulty] * random.choice([-0.3, 0.3])
-    recipe = f"tempo-warp anchor's melodic stems by rate={tempo_delta:.2f}, keep melodic content"
+def build_melody_triplet(anchor_id: str, donor_id: str, negative_id: str, difficulty: str) -> Triplet:
+    recipe = (
+        f"keep anchor bass+other (melody-carrying stems); replace drums/vocals with "
+        f"donor={donor_id}'s drums/vocals at strength={TIER_STRENGTH[difficulty]}"
+    )
     return Triplet(
-        triplet_id=f"melody_{anchor_id}_{negative_id}_{difficulty}",
+        triplet_id=f"melody_{anchor_id}_{donor_id}_{difficulty}",
         factor="melody",
         difficulty=difficulty,
         anchor_track_id=anchor_id,
-        positive_track_id=f"{anchor_id}+tempowarp{tempo_delta:.2f}",
+        positive_track_id=f"{anchor_id}+bass_other__{donor_id}+drums_vocals",
         positive_recipe=recipe,
         negative_track_id=negative_id,
         source_corpus="moisesdb",
+        donor_track_id=donor_id,
     )
 
 
@@ -129,7 +141,7 @@ def generate_triplet_pool(
             if factor == "rhythm":
                 t = build_rhythm_triplet(anchor_id, donor_id, negative_id, difficulty)
             elif factor == "melody":
-                t = build_melody_triplet(anchor_id, negative_id, difficulty)
+                t = build_melody_triplet(anchor_id, donor_id, negative_id, difficulty)
             else:
                 t = build_timbre_triplet(anchor_id, negative_id, difficulty)
             triplets.append(t)

@@ -1,7 +1,9 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from eval.annotation_agreement import filter_high_agreement, krippendorff_alpha
+from eval.aspect_correlation import aspect_correlation
 from eval.precision_at_k import precision_at_k
 from eval.triplet_accuracy import triplet_accuracy
 
@@ -73,3 +75,28 @@ def test_filter_high_agreement_drops_noisy_triplets():
     )
     gold = filter_high_agreement(df, min_annotators=3, max_std=0.5)
     assert set(gold["triplet_id"].unique()) == {"good"}
+
+
+def test_aspect_correlation_identical_aspects_are_perfectly_correlated():
+    # aspect_b is a copy of aspect_a for every track -> their pairwise
+    # cosine-similarity sequences are identical -> correlation 1.0
+    rng = np.random.default_rng(0)
+    vecs = {str(i): rng.normal(size=8) for i in range(20)}
+    df = pd.DataFrame(
+        {"track_id": list(vecs), "aspect_a": list(vecs.values()), "aspect_b": list(vecs.values())}
+    )
+    corr = aspect_correlation(df, ["aspect_a", "aspect_b"], n_pairs=200, seed=1)
+    assert corr.loc["aspect_a", "aspect_b"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_aspect_correlation_independent_aspects_are_weakly_correlated():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(
+        {
+            "track_id": [str(i) for i in range(50)],
+            "aspect_a": [rng.normal(size=8) for _ in range(50)],
+            "aspect_b": [rng.normal(size=8) for _ in range(50)],
+        }
+    )
+    corr = aspect_correlation(df, ["aspect_a", "aspect_b"], n_pairs=500, seed=1)
+    assert abs(corr.loc["aspect_a", "aspect_b"]) < 0.5

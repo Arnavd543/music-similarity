@@ -174,32 +174,24 @@ def process_one_track(
     """Separate, embed, and immediately clean up. Returns one manifest row:
     {track_id, embeddings: {stem: [floats]}, vocal_stem_path (optional, only
     kept transiently if a caller wants to run Whisper on it before cleanup)}."""
-    import torch
     import torchaudio
-    from demucs.apply import apply_model
     from demucs.audio import save_audio
+
+    from pipeline.demucs_stems import load_and_separate
 
     track_id = audio_path.stem
     track_scratch = scratch_dir / track_id
     track_scratch.mkdir(parents=True, exist_ok=True)
 
-    wav, sr = torchaudio.load(str(audio_path))
-    if wav.shape[0] == 1:
-        wav = wav.repeat(2, 1)
-    if sr != demucs_model.samplerate:
-        wav = torchaudio.functional.resample(wav, sr, demucs_model.samplerate)
-    wav = wav.to(device)
-
-    with torch.no_grad():
-        sources = apply_model(demucs_model, wav[None], device=device, progress=False)[0]
+    stems = load_and_separate(audio_path, demucs_model, device)
 
     embeddings = {}
     vocal_stem_path = None
-    for name, source in zip(demucs_model.sources, sources, strict=True):
+    for name, source in stems.items():
         if _stem_is_silent(source):
             continue
         stem_wav_path = track_scratch / f"{name}.wav"
-        save_audio(source.cpu(), str(stem_wav_path), demucs_model.samplerate)
+        save_audio(source, str(stem_wav_path), demucs_model.samplerate)
 
         stem_tensor, stem_sr = torchaudio.load(str(stem_wav_path))
         embeddings[name] = embedder.embed(stem_tensor, stem_sr).tolist()
@@ -260,27 +252,6 @@ def run_streaming_ingest(
     log.info("Done. Manifest: %s", manifest_path)
 
 
-def _load_for_demucs(audio_path: Path, demucs_model, device: str):
-    import torchaudio
-
-    wav, sr = torchaudio.load(str(audio_path))
-    if wav.shape[0] == 1:
-        wav = wav.repeat(2, 1)
-    if sr != demucs_model.samplerate:
-        wav = torchaudio.functional.resample(wav, sr, demucs_model.samplerate)
-    return wav.to(device)
-
-
-def _separate_to_stems(audio_path: Path, demucs_model, device: str) -> dict:
-    import torch
-    from demucs.apply import apply_model
-
-    wav = _load_for_demucs(audio_path, demucs_model, device)
-    with torch.no_grad():
-        sources = apply_model(demucs_model, wav[None], device=device, progress=False)[0]
-    return {name: src.cpu() for name, src in zip(demucs_model.sources, sources, strict=True)}
-
-
 def process_one_track_with_positive(
     audio_path: Path,
     demucs_model,
@@ -301,13 +272,15 @@ def process_one_track_with_positive(
     """
     from training.augmentations import make_melody_positive, make_rhythm_positive, make_vocal_positive  # noqa: F401
 
+    from pipeline.demucs_stems import load_and_separate
+
     # Track id: '123__a' (two-segment download) normalizes to '123'.
     track_id = audio_path.stem.removesuffix("__a")
     track_scratch = scratch_dir / track_id
     track_scratch.mkdir(parents=True, exist_ok=True)
 
     model_sr = demucs_model.samplerate
-    stems = _separate_to_stems(audio_path, demucs_model, device)
+    stems = load_and_separate(audio_path, demucs_model, device)
 
     # Cross-section mode: when a disjoint second segment (__b) of the same
     # song exists, its stems are *genuinely different sections* -> much
@@ -317,7 +290,7 @@ def process_one_track_with_positive(
     # *different* melody, so cross-section would be the wrong invariance.
     stems_b: dict = {}
     if second_segment_path is not None and second_segment_path.exists():
-        stems_b = _separate_to_stems(second_segment_path, demucs_model, device)
+        stems_b = load_and_separate(second_segment_path, demucs_model, device)
 
     anchor_embeddings, positive_embeddings = {}, {}
     for name in STEM_NAMES:
@@ -423,6 +396,8 @@ def run_streaming_lyrics(
     from faster_whisper import WhisperModel
     from tqdm import tqdm
 
+    from pipeline.demucs_stems import load_and_separate
+
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     demucs_model = get_model(demucs_model_name)
     demucs_model.to(device)
@@ -441,7 +416,7 @@ def run_streaming_lyrics(
     for audio_path in tqdm(remaining, desc="lyrics", unit="track"):
         try:
             track_id = audio_path.stem
-            stems = _separate_to_stems(audio_path, demucs_model, device)
+            stems = load_and_separate(audio_path, demucs_model, device)
             vocals = stems.get("vocals")
             if vocals is None or _stem_is_silent(vocals, rms_threshold=5e-3):
                 _append_row(lyrics_manifest_path, {

@@ -10,7 +10,6 @@ dependencies = [
     "transformers>=4.40",
     "demucs>=4.0.1",
     "qdrant-client>=1.9",
-    "faiss-cpu>=1.8",
     "sentence-transformers>=2.7",
     "faster-whisper>=1.0",
     "fastapi>=0.111",
@@ -24,6 +23,8 @@ dependencies = [
     "scikit-learn>=1.4",
     "tqdm>=4.66",
     "python-dotenv>=1.0",
+    "soundfile>=0.12",
+    "krippendorff>=0.8",
 ]
 
 [project.optional-dependencies]

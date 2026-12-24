@@ -25,9 +25,19 @@ from pipeline.config import ASPECT_STEM_MAP
 
 
 class AspectPairDataset(Dataset):
-    def __init__(self, anchor_parquet: Path, positive_parquet: Path, aspect: str):
+    def __init__(
+        self,
+        anchor_parquet: Path,
+        positive_parquet: Path,
+        aspect: str,
+        stems_override: list[str] | None = None,
+    ):
+        """stems_override: pool a different stem set than config.ASPECT_STEM_MAP's
+        default for this aspect -- for ablations (e.g. timbre excluding the
+        pitched stems it shares with melody) without touching the shared
+        config the deployed app also reads."""
         self.aspect = aspect
-        stems = ASPECT_STEM_MAP[aspect]
+        stems = stems_override or ASPECT_STEM_MAP[aspect]
 
         anchors = pd.read_parquet(anchor_parquet)
         positives = pd.read_parquet(positive_parquet)

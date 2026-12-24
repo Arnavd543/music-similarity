@@ -39,15 +39,12 @@ def already_done(track_id: str, out_dir: Path) -> bool:
     return all((track_out / f"{stem}.wav").exists() for stem in STEM_NAMES)
 
 
-def separate_track(model, audio_path: Path, out_dir: Path, device: str) -> None:
-    """Run Demucs on a single track and write 4 stem WAVs."""
+def load_and_separate(audio_path: Path, model, device: str) -> dict:
+    """Load audio and run Demucs, returning {stem_name: waveform_tensor (cpu)}.
+    Shared by separate_track (writes to disk) and pipeline.colab_pipeline's
+    in-memory callers -- one implementation of "run demucs on one track"."""
     import torchaudio
     from demucs.apply import apply_model
-    from demucs.audio import save_audio
-
-    track_id = audio_path.stem
-    track_out = out_dir / track_id
-    track_out.mkdir(parents=True, exist_ok=True)
 
     wav, sr = torchaudio.load(str(audio_path))
     if wav.shape[0] == 1:
@@ -58,9 +55,20 @@ def separate_track(model, audio_path: Path, out_dir: Path, device: str) -> None:
     wav = wav.to(device)
     with torch.no_grad():
         sources = apply_model(model, wav[None], device=device, progress=False)[0]
+    return {name: src.cpu() for name, src in zip(model.sources, sources, strict=True)}
 
-    for name, source in zip(model.sources, sources, strict=True):
-        save_audio(source.cpu(), str(track_out / f"{name}.wav"), model.samplerate)
+
+def separate_track(model, audio_path: Path, out_dir: Path, device: str) -> None:
+    """Run Demucs on a single track and write 4 stem WAVs."""
+    from demucs.audio import save_audio
+
+    track_id = audio_path.stem
+    track_out = out_dir / track_id
+    track_out.mkdir(parents=True, exist_ok=True)
+
+    stems = load_and_separate(audio_path, model, device)
+    for name, source in stems.items():
+        save_audio(source, str(track_out / f"{name}.wav"), model.samplerate)
 
     log.info("Separated %s -> %s", track_id, track_out)
 

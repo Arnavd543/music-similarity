@@ -10,11 +10,16 @@ Rendering per factor:
   rhythm  -- anchor's drums + bass (rhythm section) kept intact, donor
              song's vocals/other swapped in at gain scaled by the difficulty
              tier (stronger donor = harder discrimination).
-  melody  -- anchor mix tempo-warped (ffmpeg atempo: tempo changes, pitch and
-             melodic content preserved).
+  melody  -- anchor's bass + other (the melody-carrying stems) kept intact,
+             donor song's drums/vocals swapped in at gain scaled by the
+             difficulty tier -- mirrors the rhythm recipe. (Originally
+             tempo-warp-only; replaced after a raw-untrained-MERT
+             diagnostic showed it added zero signal over trained heads --
+             MERT features are mean-pooled over time, so tempo-warping
+             barely perturbs them regardless of learned disentanglement.)
   timbre  -- same song, a different section; section gap scales with tier.
 
-CPU-only: numpy + soundfile for audio, ffmpeg for tempo warping. No torch.
+CPU-only: numpy + soundfile for audio. No torch.
 
 Usage:
     python -m training.triplet_render --pool data/triplets/pool.jsonl \
@@ -27,7 +32,6 @@ import argparse
 import json
 import logging
 import random
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -43,7 +47,14 @@ CANONICAL_STEMS = ("drums", "bass", "vocals", "other")
 # against the anchor's actual groove (kick-bass lock, walking bass, etc.)
 # regardless of tempo match or gain, which is what made "easy" rhythm
 # triplets read as subtly off and "hard" ones read as barely related.
+TIMBRE_SUBWINDOW_SECONDS = 10.0
 RHYTHM_SWAP_STEMS = ("vocals", "other")
+# Melody-positive swap set: drums/vocals only. Bass+other (the
+# melody/harmony stems per ASPECT_STEM_MAP) stay with the anchor -- this
+# mirrors the rhythm fix above and replaces the original tempo-warp-only
+# construction, which a raw-untrained-MERT diagnostic showed was invisible
+# to the pipeline's time-mean-pooled features (July 24).
+MELODY_SWAP_STEMS = ("drums", "vocals")
 TIER_STRENGTH = {"easy": 0.3, "medium": 0.6, "hard": 0.9}
 TARGET_RMS = 0.1
 SEGMENT_SECONDS = 30.0
@@ -182,26 +193,22 @@ def _normalize(x: np.ndarray, target_rms: float = TARGET_RMS) -> np.ndarray:
     return y / peak * 0.99 if peak > 0.99 else y
 
 
-def _tempo_warp_ffmpeg(x: np.ndarray, sr: int, rate: float) -> np.ndarray:
-    """ffmpeg atempo: changes tempo without changing pitch. atempo only
-    accepts 0.5-2.0 per instance, which covers the recipe range."""
-    with tempfile.TemporaryDirectory() as td:
-        src, dst = Path(td) / "in.wav", Path(td) / "out.wav"
-        sf.write(str(src), x, sr)
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(src),
-             "-filter:a", f"atempo={rate:.4f}", str(dst)],
-            check=True, capture_output=True, timeout=120,
-        )
-        y, _ = _read_wav(dst)
-    return y
-
-
 def render_triplet(
-    t: dict, source: SongSource, corpus: str, out_dir: Path, sr: int = 44100
+    t: dict, source: SongSource, corpus: str, out_dir: Path, sr: int = 44100,
+    timbre_positive_mode: str = "cross_section",
 ) -> bool:
     """Render one recipe dict (a Triplet as JSON). Returns False (and logs)
-    on unrenderable songs, e.g. missing stems."""
+    on unrenderable songs, e.g. missing stems.
+
+    timbre_positive_mode: ablation switch for the timbre factor only (rhythm/
+    melody positives are stem-swap-based, not section-based, so this doesn't
+    apply to them). 'cross_section' (default, unchanged) picks a disjoint 30s
+    window elsewhere in the song. 'sub_window' instead nests a shorter crop
+    inside the anchor's own window -- a weaker, more-overlapping positive --
+    to check whether the stronger disjoint positive actually matters for
+    timbre triplet accuracy/disentanglement. Use a different --out when
+    rendering this variant; triplet_id doesn't encode the mode, so reusing
+    the cross_section output dir would resumability-skip every triplet."""
     rng = random.Random(t["triplet_id"])  # reproducible segment choices
     load = LOADERS[corpus]
     strength = TIER_STRENGTH[t["difficulty"]]
@@ -230,10 +237,24 @@ def render_triplet(
             sr, start,
         )
     elif factor == "melody":
-        rate = 1.0 + strength * rng.choice([-0.3, 0.3])
-        rate = min(2.0, max(0.5, rate))
-        positive = _tempo_warp_ffmpeg(anchor, sr, rate)
-    else:  # timbre: same song, different section; gap grows with strength
+        donor_id = t.get("donor_track_id") or t["positive_track_id"].split("__")[-1].removesuffix("+drums_vocals")
+        donor_stems = load(source.song_dir(donor_id), sr)
+        swapped = {k: v for k, v in donor_stems.items() if k in MELODY_SWAP_STEMS}
+        kept = {k: v for k, v in anchor_stems.items() if k in ("bass", "other")}
+        positive = _segment(
+            _mix({**kept, **swapped},
+                 gains={k: strength for k in swapped}),
+            sr, start,
+        )
+    elif timbre_positive_mode == "sub_window":
+        # nested sub-crop of the anchor's own window -- strength scales how
+        # far the crop drifts from the anchor's start, still fully inside it
+        anchor_mix = _mix(anchor_stems)
+        offset = int(strength * sr * (SEGMENT_SECONDS - TIMBRE_SUBWINDOW_SECONDS))
+        anchor_start_sample = int(min(start, 1.0 - SEGMENT_SECONDS * sr / max(len(anchor_mix), 1)) * len(anchor_mix))
+        sub_start = anchor_start_sample + offset
+        positive = anchor_mix[sub_start : sub_start + int(TIMBRE_SUBWINDOW_SECONDS * sr)]
+    else:  # timbre, cross_section (default): different section; gap grows with strength
         pos_start = start + 0.15 + 0.3 * strength
         positive = _segment(_mix(anchor_stems), sr, pos_start % 0.85)
 
@@ -246,7 +267,8 @@ def render_triplet(
 
 
 def render_pool(
-    pool_path: Path, corpus_dir: Path, corpus: str, out_dir: Path, zip_root: str = ""
+    pool_path: Path, corpus_dir: Path, corpus: str, out_dir: Path, zip_root: str = "",
+    timbre_positive_mode: str = "cross_section",
 ) -> tuple[int, int]:
     from tqdm import tqdm
 
@@ -255,7 +277,7 @@ def render_pool(
     ok = 0
     for t in tqdm(triplets, desc="rendering", unit="triplet"):
         try:
-            ok += render_triplet(t, source, corpus, out_dir)
+            ok += render_triplet(t, source, corpus, out_dir, timbre_positive_mode=timbre_positive_mode)
         except Exception:
             log.exception("Failed rendering %s", t.get("triplet_id"))
     return ok, len(triplets)
@@ -270,9 +292,17 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--zip-root", default="",
                         help="path inside the zip to the song dirs, e.g. 'train' (MUSDB18-HQ) or 'moisesdb/moisesdb_v0.1' (MoisesDB)")
+    parser.add_argument("--timbre-positive-mode", default="cross_section",
+                        choices=["cross_section", "sub_window"],
+                        help="ablation: 'sub_window' nests the timbre positive inside the "
+                             "anchor's own window instead of a disjoint section elsewhere in "
+                             "the song -- use a different --out, don't reuse a cross_section render dir")
     args = parser.parse_args()
 
-    ok, total = render_pool(args.pool, args.corpus_dir, args.corpus, args.out, zip_root=args.zip_root)
+    ok, total = render_pool(
+        args.pool, args.corpus_dir, args.corpus, args.out, zip_root=args.zip_root,
+        timbre_positive_mode=args.timbre_positive_mode,
+    )
     log.info("Rendered %d/%d triplets to %s", ok, total, args.out)
 
 
