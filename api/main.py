@@ -16,14 +16,18 @@ background task so the API is runnable without cloud credentials.
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 import statistics
+import threading
 import time
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, UploadFile
 
 from api.schemas import (
     PairwiseFeedback,
@@ -36,17 +40,34 @@ from api.schemas import (
 )
 from api.search import search_similar
 from pipeline.config import PATHS
-from training.personalization import PairwiseJudgment, fit_user_weights
+from pipeline.qdrant_index import close_client
+from training.personalization import MIN_JUDGMENTS, PairwiseJudgment, fit_user_weights
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-app = FastAPI(title="Controllable Multi-Axis Music Search", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    close_client()
+
+
+app = FastAPI(
+    title="Controllable Multi-Axis Music Search",
+    version="0.1.0",
+    lifespan=lifespan,
+)
 
 # --- in-memory state (job statuses and metrics are fine to lose on restart;
 # feedback judgments are durable in Qdrant via api/feedback_store.py) ---
 _upload_jobs: dict[str, UploadJobStatus] = {}
 _latencies_ms: deque[float] = deque(maxlen=2000)
+
+_ALLOWED_UPLOAD_SUFFIXES = {".mp3", ".wav", ".flac", ".ogg", ".m4a"}
+_UPLOAD_CHUNK_BYTES = 65536
+_UPLOAD_RATE_LOCK = threading.Lock()
+_upload_timestamps: dict[str, deque[float]] = {}
 
 
 @app.get("/health")
@@ -108,7 +129,7 @@ def search(req: SearchRequest) -> SearchResponse:
         from pipeline.qdrant_index import get_client
 
         judgments = load_user_judgments(get_client(), req.user_id)
-        if judgments:
+        if len(judgments) >= MIN_JUDGMENTS:
             weights = fit_user_weights(judgments)
             log.info("Personalized weights for user %s (%d judgments): %s",
                      req.user_id, len(judgments), weights)
@@ -142,7 +163,7 @@ def _process_upload(job_id: str, audio_path: str) -> None:
 
     from pipeline.colab_pipeline import process_one_track
     from pipeline.mert_embed import MertEmbedder
-    from pipeline.qdrant_index import get_client, upsert_tracks
+    from pipeline.qdrant_index import ensure_collection, get_client, upsert_tracks
     from training.aspect_heads import MultiAspectModel
 
     try:
@@ -161,19 +182,23 @@ def _process_upload(job_id: str, audio_path: str) -> None:
             ckpt = PATHS.checkpoints_dir / f"{aspect}_head.pt"
             if ckpt.exists():
                 head.load_state_dict(torch.load(ckpt, map_location="cpu"))
+            head.eval()
+        model.eval()
 
         stem_embeddings = {
             stem: torch.tensor(vec, dtype=torch.float32).unsqueeze(0)
             for stem, vec in row["embeddings"].items()
         }
-        aspect_vectors = model.project_all(stem_embeddings)
+        with torch.no_grad():
+            aspect_vectors = model.project_all(stem_embeddings)
 
-        out = {"track_id": track_id}
+        out = {"track_id": track_id, "is_upload": True}
         for aspect, vec in aspect_vectors.items():
             out[aspect] = vec.squeeze(0).detach().numpy().tolist()
         df = pd.DataFrame([out])
 
         client = get_client()
+        ensure_collection(client)
         upsert_tracks(client, df)
 
         _upload_jobs[job_id].status = "done"
@@ -182,6 +207,8 @@ def _process_upload(job_id: str, audio_path: str) -> None:
         log.exception("Upload job %s failed", job_id)
         _upload_jobs[job_id].status = "failed"
         _upload_jobs[job_id].error = str(exc)
+    finally:
+        Path(audio_path).unlink(missing_ok=True)
 
 
 _modal_calls: dict[str, object] = {}
@@ -194,12 +221,80 @@ def _modal_ingest_fn():
     return lookup("music-similarity-upload", "ingest_upload")
 
 
-@app.post("/upload", response_model=UploadJobStatus)
-async def upload(file: UploadFile, background_tasks: BackgroundTasks) -> UploadJobStatus:
-    import os
+def _require_upload_auth(request: Request) -> None:
+    token = os.getenv("MS_UPLOAD_TOKEN", "")
+    use_modal = bool(os.getenv("USE_MODAL_UPLOAD"))
+    if use_modal and not token:
+        raise HTTPException(
+            status_code=503,
+            detail="MS_UPLOAD_TOKEN must be configured when USE_MODAL_UPLOAD is enabled",
+        )
+    if not token:
+        return
 
+    auth_header = request.headers.get("authorization", "")
+    provided = ""
+    if auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided:
+        provided = request.headers.get("x-api-key", "").strip()
+    if not provided or not hmac.compare_digest(provided, token):
+        raise HTTPException(status_code=401, detail="Invalid or missing upload token")
+
+
+def _check_upload_rate_limit(request: Request) -> None:
+    max_requests = int(os.getenv("MS_UPLOAD_RATE_LIMIT", "5"))
+    window_seconds = float(os.getenv("MS_UPLOAD_RATE_WINDOW_SECONDS", "60"))
+    if max_requests <= 0:
+        return
+
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_key = forwarded or (request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    with _UPLOAD_RATE_LOCK:
+        q = _upload_timestamps.setdefault(client_key, deque())
+        cutoff = now - window_seconds
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= max_requests:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Upload rate limit exceeded ({max_requests} per {int(window_seconds)}s)",
+            )
+        q.append(now)
+
+
+@app.post("/upload", response_model=UploadJobStatus)
+async def upload(
+    request: Request, file: UploadFile, background_tasks: BackgroundTasks
+) -> UploadJobStatus:
+    _require_upload_auth(request)
+    _check_upload_rate_limit(request)
+
+    suffix = (Path(file.filename or "upload.mp3").suffix or ".mp3").lower()
+    if suffix not in _ALLOWED_UPLOAD_SUFFIXES:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio format: {suffix}")
+
+    max_bytes = int(os.getenv("MS_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload exceeds maximum size of {max_bytes} bytes",
+            )
+        chunks.append(chunk)
+
+    if total_bytes == 0:
+        raise HTTPException(status_code=400, detail="Empty upload file")
+
+    contents = b"".join(chunks)
     job_id = str(uuid.uuid4())
-    contents = await file.read()
     status = UploadJobStatus(job_id=job_id, status="queued")
     _upload_jobs[job_id] = status
 
@@ -216,7 +311,6 @@ async def upload(file: UploadFile, background_tasks: BackgroundTasks) -> UploadJ
         return status
 
     # local CPU fallback: works without cloud credentials, but slow (~minutes)
-    suffix = Path(file.filename or "upload.mp3").suffix or ".mp3"
     dest = PATHS.audio_dir / f"upload_{job_id}{suffix}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(contents)
@@ -225,7 +319,8 @@ async def upload(file: UploadFile, background_tasks: BackgroundTasks) -> UploadJ
 
 
 @app.get("/upload/{job_id}", response_model=UploadJobStatus)
-def upload_status(job_id: str) -> UploadJobStatus:
+def upload_status(job_id: str, request: Request) -> UploadJobStatus:
+    _require_upload_auth(request)
     status = _upload_jobs.get(job_id)
     if status is None:
         raise HTTPException(status_code=404, detail="Unknown job_id")
@@ -278,10 +373,10 @@ def feedback(fb: PairwiseFeedback) -> dict:
         seed_sims_b=per_aspect_sims(b_v),
         chose_a=fb.chose_a,
     )
-    from api.feedback_store import load_user_judgments, save_judgment
+    from api.feedback_store import count_user_judgments, save_judgment
 
     save_judgment(client, fb.user_id, fb.seed_track_id, judgment)
-    n = len(load_user_judgments(client, fb.user_id))
+    n = count_user_judgments(client, fb.user_id)
     log.info("Recorded feedback for user=%s seed=%s (%d total)", fb.user_id, fb.seed_track_id, n)
     return {"status": "recorded", "n_judgments": n}
 

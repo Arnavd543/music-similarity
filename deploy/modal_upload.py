@@ -49,9 +49,11 @@ checkpoints = modal.Volume.from_name("music-similarity-checkpoints", create_if_m
 )
 def ingest_upload(audio_bytes: bytes, track_id: str) -> dict:
     """Returns {track_id, status, aspects_indexed}."""
+    import shutil
     import tempfile
     from pathlib import Path
 
+    import pandas as pd
     import torch
     from demucs.pretrained import get_model
 
@@ -61,42 +63,43 @@ def ingest_upload(audio_bytes: bytes, track_id: str) -> dict:
     from training.aspect_heads import MultiAspectModel
 
     scratch = Path(tempfile.mkdtemp())
-    audio_path = scratch / f"{track_id}.mp3"
-    audio_path.write_bytes(audio_bytes)
+    try:
+        audio_path = scratch / f"{track_id}.mp3"
+        audio_path.write_bytes(audio_bytes)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    demucs_model = get_model("htdemucs")
-    demucs_model.to(device)
-    demucs_model.eval()
-    embedder = MertEmbedder(device=device)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        demucs_model = get_model("htdemucs")
+        demucs_model.to(device)
+        demucs_model.eval()
+        embedder = MertEmbedder(device=device)
 
-    row = process_one_track(audio_path, demucs_model, embedder, scratch, device)
+        row = process_one_track(audio_path, demucs_model, embedder, scratch, device)
 
-    model = MultiAspectModel()
-    for aspect, head in model.heads.items():
-        ckpt = Path("/checkpoints") / f"{aspect}_head.pt"
-        if ckpt.exists():
-            head.load_state_dict(torch.load(ckpt, map_location="cpu"))
-            head.eval()
+        model = MultiAspectModel()
+        for aspect, head in model.heads.items():
+            ckpt = Path("/checkpoints") / f"{aspect}_head.pt"
+            if ckpt.exists():
+                head.load_state_dict(torch.load(ckpt, map_location="cpu"))
+                head.eval()
 
-    stem_embeddings = {
-        stem: torch.tensor(vec, dtype=torch.float32).unsqueeze(0)
-        for stem, vec in row["embeddings"].items()
-    }
-    with torch.no_grad():
-        projected = model.project_all(stem_embeddings)
+        stem_embeddings = {
+            stem: torch.tensor(vec, dtype=torch.float32).unsqueeze(0)
+            for stem, vec in row["embeddings"].items()
+        }
+        with torch.no_grad():
+            projected = model.project_all(stem_embeddings)
 
-    import pandas as pd
+        out = {"track_id": track_id, "is_upload": True}
+        for aspect, vec in projected.items():
+            out[aspect] = vec.squeeze(0).numpy().tolist()
 
-    out = {"track_id": track_id}
-    for aspect, vec in projected.items():
-        out[aspect] = vec.squeeze(0).numpy().tolist()
+        client = get_client()  # reads QDRANT_URL/API_KEY from the modal secret
+        ensure_collection(client)
+        upsert_tracks(client, pd.DataFrame([out]))
 
-    client = get_client()  # reads QDRANT_URL/API_KEY from the modal secret
-    ensure_collection(client)
-    upsert_tracks(client, pd.DataFrame([out]))
-
-    return {"track_id": track_id, "status": "done", "aspects_indexed": sorted(projected)}
+        return {"track_id": track_id, "status": "done", "aspects_indexed": sorted(projected)}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 @app.local_entrypoint()

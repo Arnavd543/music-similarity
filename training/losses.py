@@ -33,6 +33,8 @@ def circle_loss(
     it is from optimal, avoiding gradient saturation on easy negatives."""
     sim = anchor @ positive.T  # (B, B), cosine sims since inputs are normalized
     B = anchor.shape[0]
+    if B < 2:
+        raise ValueError(f"circle_loss requires batch size >= 2 for in-batch negatives, got {B}")
     pos_mask = torch.eye(B, device=anchor.device, dtype=torch.bool)
     neg_mask = ~pos_mask
 
@@ -41,8 +43,9 @@ def circle_loss(
     delta_p = 1 - margin
     delta_n = margin
 
-    alpha_p = torch.clamp(op - sim, min=0.0)
-    alpha_n = torch.clamp(sim - on, min=0.0)
+    sim_det = sim.detach()
+    alpha_p = torch.clamp(op - sim_det, min=0.0)
+    alpha_n = torch.clamp(sim_det - on, min=0.0)
 
     logit_p = -gamma * alpha_p * (sim - delta_p)
     logit_n = gamma * alpha_n * (sim - delta_n)

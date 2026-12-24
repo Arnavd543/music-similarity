@@ -178,12 +178,20 @@ def _mix(stems: dict[str, np.ndarray], gains: dict[str, float] | None = None) ->
     return acc
 
 
-def _segment(x: np.ndarray, sr: int, start_frac: float, seconds: float = SEGMENT_SECONDS) -> np.ndarray:
+def _segment_range(
+    length: int, sr: int, start_frac: float, seconds: float = SEGMENT_SECONDS
+) -> tuple[int, int]:
     n = int(seconds * sr)
-    if len(x) <= n:
-        return x
-    start = int(min(start_frac, 1.0 - n / len(x)) * len(x))
-    return x[start : start + n]
+    if length <= n:
+        return (0, length)
+    clamped = max(0.0, min(start_frac, 1.0 - n / length))
+    start_idx = int(clamped * length)
+    return (start_idx, start_idx + n)
+
+
+def _segment(x: np.ndarray, sr: int, start_frac: float, seconds: float = SEGMENT_SECONDS) -> np.ndarray:
+    start_idx, end_idx = _segment_range(len(x), sr, start_frac, seconds=seconds)
+    return x[start_idx:end_idx]
 
 
 def _normalize(x: np.ndarray, target_rms: float = TARGET_RMS) -> np.ndarray:
@@ -223,40 +231,38 @@ def render_triplet(
         return False
 
     start = rng.uniform(0.2, 0.5)
-    anchor = _segment(_mix(anchor_stems), sr, start)
+    anchor_mix = _mix(anchor_stems)
+    a_start, a_end = _segment_range(len(anchor_mix), sr, start)
+    anchor = anchor_mix[a_start:a_end]
 
     factor = t["factor"]
-    if factor == "rhythm":
-        donor_id = t.get("donor_track_id") or t["positive_track_id"].split("__")[-1].removesuffix("+vocals_other")
+    if factor in ("rhythm", "melody"):
+        if factor == "rhythm":
+            donor_suffix, swap_stems, keep_stems = "+vocals_other", RHYTHM_SWAP_STEMS, ("drums", "bass")
+        else:
+            donor_suffix, swap_stems, keep_stems = "+drums_vocals", MELODY_SWAP_STEMS, ("bass", "other")
+        donor_id = t.get("donor_track_id") or t["positive_track_id"].split("__")[-1].removesuffix(donor_suffix)
         donor_stems = load(source.song_dir(donor_id), sr)
-        swapped = {k: v for k, v in donor_stems.items() if k in RHYTHM_SWAP_STEMS}
-        kept = {k: v for k, v in anchor_stems.items() if k in ("drums", "bass")}
-        positive = _segment(
-            _mix({**kept, **swapped},
-                 gains={k: strength for k in swapped}),
-            sr, start,
-        )
-    elif factor == "melody":
-        donor_id = t.get("donor_track_id") or t["positive_track_id"].split("__")[-1].removesuffix("+drums_vocals")
-        donor_stems = load(source.song_dir(donor_id), sr)
-        swapped = {k: v for k, v in donor_stems.items() if k in MELODY_SWAP_STEMS}
-        kept = {k: v for k, v in anchor_stems.items() if k in ("bass", "other")}
-        positive = _segment(
-            _mix({**kept, **swapped},
-                 gains={k: strength for k in swapped}),
-            sr, start,
-        )
+        swapped = {k: v for k, v in donor_stems.items() if k in swap_stems}
+        kept = {k: v for k, v in anchor_stems.items() if k in keep_stems}
+        if not kept or not swapped:
+            log.warning("Skipping %s: missing %s stems (kept=%s, swapped=%s)", t["triplet_id"], factor, list(kept), list(swapped))
+            return False
+        kept_mix = _mix(kept)
+        kept_seg = _segment(kept_mix, sr, start) if len(kept_mix) < a_end else kept_mix[a_start:a_end]
+        swapped_seg = _segment(_mix(swapped, gains={k: strength for k in swapped}), sr, start)
+        n_pos = min(len(kept_seg), len(swapped_seg))
+        positive = kept_seg[:n_pos] + swapped_seg[:n_pos]
     elif timbre_positive_mode == "sub_window":
         # nested sub-crop of the anchor's own window -- strength scales how
         # far the crop drifts from the anchor's start, still fully inside it
-        anchor_mix = _mix(anchor_stems)
-        offset = int(strength * sr * (SEGMENT_SECONDS - TIMBRE_SUBWINDOW_SECONDS))
-        anchor_start_sample = int(min(start, 1.0 - SEGMENT_SECONDS * sr / max(len(anchor_mix), 1)) * len(anchor_mix))
-        sub_start = anchor_start_sample + offset
-        positive = anchor_mix[sub_start : sub_start + int(TIMBRE_SUBWINDOW_SECONDS * sr)]
+        sub_len = min(int(TIMBRE_SUBWINDOW_SECONDS * sr), len(anchor))
+        max_offset = max(0, len(anchor) - sub_len)
+        offset = min(int(strength * max_offset), max_offset)
+        positive = anchor[offset : offset + sub_len]
     else:  # timbre, cross_section (default): different section; gap grows with strength
-        pos_start = start + 0.15 + 0.3 * strength
-        positive = _segment(_mix(anchor_stems), sr, pos_start % 0.85)
+        pos_start = (start + 0.15 + 0.3 * strength) % 0.85
+        positive = _segment(anchor_mix, sr, pos_start)
 
     negative = _segment(_mix(negative_stems), sr, rng.uniform(0.2, 0.5))
 

@@ -17,6 +17,8 @@ from sklearn.linear_model import LogisticRegression
 
 from pipeline.config import ASPECTS
 
+MIN_JUDGMENTS = 5
+
 
 @dataclass
 class PairwiseJudgment:
@@ -34,7 +36,7 @@ def fit_user_weights(
 ) -> dict[str, float]:
     """Returns a non-negative, sum-to-1 weight per aspect (so it plugs
     directly into the slider UI / server-side fusion score)."""
-    if len(judgments) < 5:
+    if len(judgments) < MIN_JUDGMENTS:
         # Not enough signal yet -- fall back to uniform weights (equivalent
         # to "sliders all centered") rather than overfitting to a handful
         # of clicks.

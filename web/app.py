@@ -14,6 +14,11 @@ import requests
 import streamlit as st
 
 API_BASE = os.getenv("MS_API_BASE", "http://localhost:8000")
+UPLOAD_TOKEN = os.getenv("MS_UPLOAD_TOKEN", "")
+
+
+def _auth_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {UPLOAD_TOKEN}"} if UPLOAD_TOKEN else {}
 
 st.set_page_config(page_title="Controllable Music Search", layout="wide")
 st.title("Controllable Multi-Axis Music Search")
@@ -56,21 +61,36 @@ with st.sidebar:
 st.subheader("Upload your own song")
 uploaded = st.file_uploader("MP3/WAV", type=["mp3", "wav"])
 if uploaded is not None and st.button("Process upload"):
-    resp = requests.post(
-        f"{API_BASE}/upload", files={"file": (uploaded.name, uploaded.getvalue())}, timeout=30
-    )
-    resp.raise_for_status()
-    job = resp.json()
-    st.session_state["upload_job_id"] = job["job_id"]
-    st.info(f"Queued as job {job['job_id']}. Poll below once it's indexed.")
+    try:
+        resp = requests.post(
+            f"{API_BASE}/upload",
+            files={"file": (uploaded.name, uploaded.getvalue())},
+            headers=_auth_headers(),
+            timeout=30,
+        )
+        resp.raise_for_status()
+        job = resp.json()
+    except requests.RequestException as exc:
+        st.error(f"Upload failed: {exc}")
+    else:
+        st.session_state["upload_job_id"] = job["job_id"]
+        st.info(f"Queued as job {job['job_id']}. Poll below once it's indexed.")
 
 if "upload_job_id" in st.session_state and st.button("Check upload status"):
-    resp = requests.get(f"{API_BASE}/upload/{st.session_state['upload_job_id']}", timeout=10)
-    resp.raise_for_status()
-    status = resp.json()
-    st.json(status)
-    if status["status"] == "done":
-        seed_track_id = status["track_id"]
+    try:
+        resp = requests.get(
+            f"{API_BASE}/upload/{st.session_state['upload_job_id']}",
+            headers=_auth_headers(),
+            timeout=10,
+        )
+        resp.raise_for_status()
+        status = resp.json()
+    except requests.RequestException as exc:
+        st.error(f"Upload status check failed: {exc}")
+    else:
+        st.json(status)
+        if status["status"] == "done":
+            seed_track_id = status["track_id"]
 
 if search_clicked and seed_track_id:
     payload = {
@@ -122,15 +142,20 @@ candidate_a = col_a.text_input("Candidate A track ID")
 candidate_b = col_b.text_input("Candidate B track ID")
 choice = st.radio("More similar to the seed:", ["A", "B"], horizontal=True)
 if st.button("Submit feedback") and seed_track_id and candidate_a and candidate_b and user_id:
-    requests.post(
-        f"{API_BASE}/feedback",
-        json={
-            "user_id": user_id,
-            "seed_track_id": seed_track_id,
-            "candidate_a": candidate_a,
-            "candidate_b": candidate_b,
-            "chose_a": choice == "A",
-        },
-        timeout=10,
-    )
-    st.success("Feedback recorded.")
+    try:
+        resp = requests.post(
+            f"{API_BASE}/feedback",
+            json={
+                "user_id": user_id,
+                "seed_track_id": seed_track_id,
+                "candidate_a": candidate_a,
+                "candidate_b": candidate_b,
+                "chose_a": choice == "A",
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        st.error(f"Feedback submission failed: {exc}")
+    else:
+        st.success("Feedback recorded.")

@@ -8,9 +8,12 @@ Output parquet: track_id | lyrics_text | source (lrclib|whisper) | embedding
 from __future__ import annotations
 
 import argparse
+import csv
 import logging
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -20,6 +23,27 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
+
+
+def load_metadata_tsv(metadata_tsv: Path) -> list[dict[str, str]]:
+    """Parse MTG-Jamendo metadata TSV without truncating variable trailing TAGS columns."""
+    rows: list[dict[str, str]] = []
+    with metadata_tsv.open(newline="", encoding="utf-8") as f:
+        reader = csv.reader(f, delimiter="\t")
+        header = next(reader, None)
+        if not header:
+            return rows
+        id_col = header.index("TRACK_ID")
+        artist_col = next((header.index(c) for c in ("ARTIST_NAME", "ARTIST") if c in header), None)
+        title_col = next((header.index(c) for c in ("TITLE", "TRACK_NAME") if c in header), None)
+        for fields in reader:
+            if not fields or len(fields) <= id_col:
+                continue
+            track_id = fields[id_col].removeprefix("track_")
+            artist = fields[artist_col] if artist_col is not None and artist_col < len(fields) else ""
+            title = fields[title_col] if title_col is not None and title_col < len(fields) else ""
+            rows.append({"track_id": track_id, "artist": artist, "title": title})
+    return rows
 
 
 def lrclib_lookup(artist: str, title: str) -> str | None:
@@ -41,28 +65,41 @@ def lrclib_lookup(artist: str, title: str) -> str | None:
     return None
 
 
-def whisper_transcribe(vocal_stem_path: Path, model_size: str = MODEL.whisper_model) -> str | None:
-    """Fallback: transcribe the isolated vocal stem with faster-whisper."""
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        log.error("faster-whisper not installed; run `uv pip install faster-whisper`")
-        return None
+@lru_cache(maxsize=2)
+def _get_whisper_model(model_size: str):
+    from faster_whisper import WhisperModel
 
-    model = WhisperModel(model_size, compute_type="auto")
+    return WhisperModel(model_size, compute_type="auto")
+
+
+def whisper_transcribe(
+    vocal_stem_path: Path, model_size: str = MODEL.whisper_model, model=None
+) -> str | None:
+    """Fallback: transcribe the isolated vocal stem with faster-whisper."""
+    if model is None:
+        try:
+            model = _get_whisper_model(model_size)
+        except ImportError:
+            log.error("faster-whisper not installed; run `uv pip install faster-whisper`")
+            return None
+
     segments, _info = model.transcribe(str(vocal_stem_path), vad_filter=True)
     text = " ".join(seg.text.strip() for seg in segments)
     return text.strip() or None
 
 
 def get_lyrics_for_track(
-    track_id: str, artist: str, title: str, vocal_stem_path: Path | None
+    track_id: str,
+    artist: str,
+    title: str,
+    vocal_stem_path: Path | None,
+    whisper_model=None,
 ) -> tuple[str | None, str]:
     text = lrclib_lookup(artist, title)
     if text:
         return text, "lrclib"
     if vocal_stem_path and vocal_stem_path.exists():
-        text = whisper_transcribe(vocal_stem_path)
+        text = whisper_transcribe(vocal_stem_path, model=whisper_model)
         if text:
             return text, "whisper"
     return None, "none"
@@ -75,6 +112,26 @@ def embed_lyrics(texts: list[str], model_name: str = MODEL.sentence_model):
     return model.encode(texts, show_progress_bar=True, normalize_embeddings=True)
 
 
+def build_lyrics_dataframe(rows: list[dict], embed_fn=embed_lyrics) -> pd.DataFrame:
+    """Attach sentence embeddings to rows before building the DataFrame."""
+    out_rows = [dict(r) for r in rows]
+    has_text_idx = [
+        i for i, r in enumerate(out_rows)
+        if isinstance(r.get("lyrics_text"), str) and r["lyrics_text"]
+    ]
+    for r in out_rows:
+        r["embedding"] = None
+    if has_text_idx:
+        texts = [out_rows[i]["lyrics_text"] for i in has_text_idx]
+        embeddings = embed_fn(texts)
+        for idx, emb in zip(has_text_idx, embeddings, strict=True):
+            out_rows[idx]["embedding"] = np.asarray(emb, dtype=np.float32).tolist()
+    log.info("Lyrics found for %d / %d tracks", len(has_text_idx), len(out_rows))
+    if not out_rows:
+        return pd.DataFrame(columns=["track_id", "lyrics_text", "source", "embedding"])
+    return pd.DataFrame(out_rows)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -85,25 +142,15 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=PATHS.lyrics_dir / "lyrics.parquet")
     args = parser.parse_args()
 
-    meta = pd.read_csv(args.metadata, sep="\t")
+    meta_rows = load_metadata_tsv(args.metadata)
     rows = []
-    for _, row in meta.iterrows():
-        track_id = str(row["TRACK_ID"]).replace("track_", "")
-        artist = row.get("ARTIST_NAME", row.get("ARTIST", ""))
-        title = row.get("TITLE", row.get("TRACK_NAME", ""))
+    for row in meta_rows:
+        track_id = row["track_id"]
         vocal_path = args.stems_dir / track_id / "vocals.wav"
-
-        text, source = get_lyrics_for_track(track_id, artist, title, vocal_path)
+        text, source = get_lyrics_for_track(track_id, row["artist"], row["title"], vocal_path)
         rows.append({"track_id": track_id, "lyrics_text": text, "source": source})
 
-    df = pd.DataFrame(rows)
-    has_text = df["lyrics_text"].notna()
-    log.info("Lyrics found for %d / %d tracks", has_text.sum(), len(df))
-
-    if has_text.any():
-        embeddings = embed_lyrics(df.loc[has_text, "lyrics_text"].tolist())
-        df.loc[has_text, "embedding"] = list(embeddings.tolist())
-
+    df = build_lyrics_dataframe(rows)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(args.out)
     log.info("Wrote %s", args.out)

@@ -22,21 +22,34 @@ def _reliability_matrix(df: pd.DataFrame) -> np.ndarray:
     return pivot.to_numpy(dtype=float)
 
 
+_VALID_LEVELS = {"nominal", "ordinal", "interval", "ratio"}
+
+
 def krippendorff_alpha(df: pd.DataFrame, level: str = "ordinal") -> float:
-    """Krippendorff's alpha via the `krippendorff` package -- this used to be
-    a hand-rolled O(n^2) Python-loop implementation; replaced so the paper's
-    gold-set filtering statistic runs on a validated implementation instead
-    of one nobody had checked against the reference."""
+    """Krippendorff's alpha via the `krippendorff` package."""
     import krippendorff as kd
 
+    if level not in _VALID_LEVELS:
+        raise ValueError(
+            f"Invalid level_of_measurement {level!r}; expected one of {sorted(_VALID_LEVELS)}"
+        )
+    if df.empty:
+        return float("nan")
+
     matrix = _reliability_matrix(df)  # (items, annotators)
-    try:
-        return float(kd.alpha(reliability_data=matrix.T, level_of_measurement=level))
-    except ValueError:
-        # the package raises when every rating is identical (no variance to
-        # measure agreement over) instead of returning a value -- that's
-        # "perfect agreement" for our purposes
+    if matrix.size == 0 or matrix.shape[1] < 2:
+        return float("nan")
+
+    non_nan_per_item = np.sum(~np.isnan(matrix), axis=1)
+    overlapping = matrix[non_nan_per_item >= 2]
+    if overlapping.size == 0:
+        return float("nan")
+
+    valid_vals = overlapping[~np.isnan(overlapping)]
+    if np.unique(valid_vals).size < 2:
         return 1.0
+
+    return float(kd.alpha(reliability_data=matrix.T, level_of_measurement=level))
 
 
 def filter_high_agreement(

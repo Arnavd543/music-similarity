@@ -20,7 +20,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-import torchaudio
 
 from pipeline.config import MODEL, PATHS, STEM_NAMES
 
@@ -39,22 +38,58 @@ class MertEmbedder:
         self.sample_rate = self.processor.sampling_rate
 
     @torch.no_grad()
-    def embed(self, wav: torch.Tensor, sr: int) -> np.ndarray:
-        """wav: mono float tensor. Returns a single (768,) mean-pooled embedding
-        (averaged across MERT's 13 hidden-state layers, then over time)."""
-        if wav.dim() > 1:
-            wav = wav.mean(dim=0)
-        if sr != self.sample_rate:
-            wav = torchaudio.functional.resample(wav, sr, self.sample_rate)
-
+    def _embed_chunk(self, chunk: torch.Tensor) -> torch.Tensor:
         inputs = self.processor(
-            wav.numpy(), sampling_rate=self.sample_rate, return_tensors="pt"
+            chunk.detach().cpu().numpy(), sampling_rate=self.sample_rate, return_tensors="pt"
         ).to(self.device)
         outputs = self.model(**inputs, output_hidden_states=True)
         # (num_layers=13, time, 768) -> mean over layers, then over time
         hidden = torch.stack(outputs.hidden_states, dim=1).squeeze(0)  # (13, T, 768)
         layer_mean = hidden.mean(dim=0)  # (T, 768)
-        pooled = layer_mean.mean(dim=0)  # (768,)
+        return layer_mean.mean(dim=0)  # (768,)
+
+    @torch.no_grad()
+    def embed(
+        self,
+        wav: torch.Tensor,
+        sr: int,
+        max_chunk_seconds: float = MODEL.segment_seconds,
+        max_total_seconds: float = 300.0,
+    ) -> np.ndarray:
+        """wav: mono float tensor. Returns a single (768,) sample-length-weighted
+        mean-pooled embedding across non-overlapping chunks."""
+        if wav.dim() > 1:
+            wav = wav.mean(dim=0)
+        if sr != self.sample_rate:
+            import torchaudio
+
+            wav = torchaudio.functional.resample(wav, sr, self.sample_rate)
+
+        max_total_samples = int(max_total_seconds * self.sample_rate)
+        if max_total_samples > 0 and wav.numel() > max_total_samples:
+            wav = wav[:max_total_samples]
+
+        chunk_samples = int(max_chunk_seconds * self.sample_rate)
+        if chunk_samples <= 0 or wav.numel() <= chunk_samples:
+            chunks = [wav]
+        else:
+            chunks = [wav[i : i + chunk_samples] for i in range(0, wav.numel(), chunk_samples)]
+            min_sliver = int(0.5 * self.sample_rate)
+            if len(chunks) > 1 and chunks[-1].numel() < min_sliver:
+                chunks.pop()
+
+        embs = []
+        weights = []
+        for chunk in chunks:
+            embs.append(self._embed_chunk(chunk))
+            weights.append(chunk.numel())
+
+        if len(embs) == 1:
+            return embs[0].cpu().numpy()
+
+        w = torch.tensor(weights, dtype=embs[0].dtype, device=embs[0].device)
+        w = w / w.sum()
+        pooled = (torch.stack(embs, dim=0) * w.unsqueeze(-1)).sum(dim=0)
         return pooled.cpu().numpy()
 
 
@@ -75,6 +110,8 @@ def main() -> None:
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
     args = parser.parse_args()
+
+    import torchaudio
 
     embedder = MertEmbedder(args.model)
 

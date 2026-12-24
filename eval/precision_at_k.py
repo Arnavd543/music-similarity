@@ -37,16 +37,20 @@ def build_tag_index(metadata_tsv: Path) -> dict[str, set[str]]:
 
 
 def knn(query_id: str, embeddings: dict[str, np.ndarray], k: int) -> list[str]:
-    q = embeddings[query_id]
+    if k <= 0 or len(embeddings) <= 1:
+        return []
+    other_ids = [tid for tid in embeddings if tid != query_id]
+    if not other_ids:
+        return []
+    q = np.asarray(embeddings[query_id], dtype=np.float32)
     q = q / (np.linalg.norm(q) + 1e-8)
-    scored = []
-    for track_id, vec in embeddings.items():
-        if track_id == query_id:
-            continue
-        v = vec / (np.linalg.norm(vec) + 1e-8)
-        scored.append((track_id, float(q @ v)))
-    scored.sort(key=lambda x: -x[1])
-    return [tid for tid, _ in scored[:k]]
+    mat = np.stack([np.asarray(embeddings[tid], dtype=np.float32) for tid in other_ids], axis=0)
+    mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
+    sims = mat @ q
+    eff_k = min(k, len(other_ids))
+    top_idx = np.argpartition(sims, -eff_k)[-eff_k:]
+    top_idx = top_idx[np.argsort(-sims[top_idx], kind="stable")]
+    return [other_ids[i] for i in top_idx]
 
 
 def precision_at_k(
@@ -55,21 +59,40 @@ def precision_at_k(
     k: int = 10,
     n_queries: int | None = None,
     seed: int = 42,
+    batch_size: int = 256,
 ) -> float:
     """A retrieved track counts as relevant if it shares >=1 tag with the
     query. This is a coarse proxy (exact match on tag sets would be too
     strict) but scales to thousands of queries with zero human labeling."""
-    rng = np.random.default_rng(seed)
-    query_ids = [tid for tid in embeddings if tid in tag_index and tag_index[tid]]
+    track_ids = list(embeddings.keys())
+    if len(track_ids) <= 1 or k <= 0:
+        return float("nan")
+
+    id_to_idx = {tid: i for i, tid in enumerate(track_ids)}
+    query_ids = [tid for tid in track_ids if tid in tag_index and tag_index[tid]]
+    if not query_ids:
+        return float("nan")
+
     if n_queries:
+        rng = np.random.default_rng(seed)
         query_ids = list(rng.choice(query_ids, size=min(n_queries, len(query_ids)), replace=False))
 
+    M = np.stack([np.asarray(embeddings[tid], dtype=np.float32) for tid in track_ids], axis=0)
+    M = M / (np.linalg.norm(M, axis=1, keepdims=True) + 1e-8)
+    eff_k = min(k, len(track_ids) - 1)
+
     precisions = []
-    for qid in query_ids:
-        neighbors = knn(qid, embeddings, k)
-        q_tags = tag_index[qid]
-        relevant = sum(1 for nid in neighbors if tag_index.get(nid, set()) & q_tags)
-        precisions.append(relevant / k)
+    for start in range(0, len(query_ids), batch_size):
+        q_batch = query_ids[start : start + batch_size]
+        q_indices = np.array([id_to_idx[qid] for qid in q_batch], dtype=np.intp)
+        sims = M[q_indices] @ M.T
+        sims[np.arange(len(q_indices)), q_indices] = -np.inf
+        top_idx = np.argpartition(sims, -eff_k, axis=1)[:, -eff_k:]
+        for row_i, qid in enumerate(q_batch):
+            q_tags = tag_index[qid]
+            neighbors = [track_ids[j] for j in top_idx[row_i]]
+            relevant = sum(1 for nid in neighbors if tag_index.get(nid, set()) & q_tags)
+            precisions.append(relevant / k)
 
     return float(np.mean(precisions)) if precisions else float("nan")
 

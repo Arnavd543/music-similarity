@@ -14,10 +14,31 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install lightweight deps
-        run: pip install pytest pyflakes pandas numpy pyarrow scikit-learn requests tqdm
+        run: >
+          pip install pytest pyflakes pandas numpy pyarrow scikit-learn requests
+          tqdm krippendorff soundfile fastapi httpx python-multipart qdrant-client
       - name: Lint (undefined names are how compute gets burned)
         run: |
-          python -m pyflakes pipeline/ training/ eval/ api/ web/ | grep -v "imported but unused" | tee /tmp/pyflakes.out
+          python -m pyflakes pipeline/ training/ eval/ api/ web/ deploy/ | grep -v "imported but unused" | tee /tmp/pyflakes.out
           test ! -s /tmp/pyflakes.out
-      - name: Unit tests (pure-logic, no GPU/model downloads)
-        run: pytest tests/test_colab_pipeline.py tests/test_eval.py tests/test_triplet_engine.py -q
+      - name: Unit tests (non-torch, no GPU/model downloads)
+        run: >
+          pytest tests/
+          --ignore=tests/test_losses.py
+          --ignore=tests/test_aspect_heads.py
+          --ignore=tests/test_mert_embed.py
+          -q
+
+  test-torch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and test deps
+        run: |
+          pip install pytest numpy pandas
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Torch unit tests (no GPU/model downloads)
+        run: pytest tests/test_losses.py tests/test_aspect_heads.py tests/test_mert_embed.py -q

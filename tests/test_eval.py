@@ -1,10 +1,12 @@
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from eval.annotation_agreement import filter_high_agreement, krippendorff_alpha
 from eval.aspect_correlation import aspect_correlation
-from eval.precision_at_k import precision_at_k
+from eval.precision_at_k import knn, precision_at_k
 from eval.triplet_accuracy import triplet_accuracy
 
 
@@ -42,15 +44,30 @@ def test_triplet_accuracy_failure_case():
 def test_precision_at_k_perfect_overlap():
     embeddings = {str(i): np.array([1.0, 0.0]) + np.random.default_rng(i).normal(0, 0.001, 2) for i in range(10)}
     tag_index = {str(i): {"genre---rock"} for i in range(10)}
-    p = precision_at_k(embeddings, tag_index, k=5, n_queries=5)
+    p = precision_at_k(embeddings, tag_index, k=5, n_queries=5, batch_size=2)
     assert p == 1.0  # every track shares the tag, so every neighbor is relevant
 
 
 def test_precision_at_k_no_overlap():
     embeddings = {str(i): np.random.default_rng(i).normal(size=2) for i in range(10)}
     tag_index = {str(i): {f"genre---{i}"} for i in range(10)}  # unique tag per track
-    p = precision_at_k(embeddings, tag_index, k=5, n_queries=5)
+    p = precision_at_k(embeddings, tag_index, k=5, n_queries=5, batch_size=2)
     assert p == 0.0
+
+
+def test_precision_at_k_edge_cases_and_knn_order():
+    assert math.isnan(precision_at_k({}, {}, k=5))
+    assert math.isnan(precision_at_k({"a": np.array([1.0, 0.0])}, {"a": {"x"}}, k=5))
+    assert math.isnan(precision_at_k({"a": np.array([1.0, 0.0]), "b": np.array([0.0, 1.0])}, {}, k=5))
+
+    embs = {
+        "q": np.array([1.0, 0.0]),
+        "far": np.array([-1.0, 0.0]),
+        "mid": np.array([0.5, 0.5]),
+        "near": np.array([0.99, 0.1]),
+    }
+    assert knn("q", embs, k=2) == ["near", "mid"]
+    assert knn("q", embs, k=0) == []
 
 
 def test_krippendorff_alpha_perfect_agreement():
@@ -63,6 +80,34 @@ def test_krippendorff_alpha_perfect_agreement():
     )
     alpha = krippendorff_alpha(df)
     assert alpha == 1.0
+
+
+def test_krippendorff_alpha_edge_cases_and_validation():
+    with pytest.raises(ValueError, match="Invalid level_of_measurement"):
+        krippendorff_alpha(pd.DataFrame(), level="invalid")
+
+    empty = pd.DataFrame(columns=["triplet_id", "annotator_id", "rating"])
+    assert math.isnan(krippendorff_alpha(empty))
+
+    single_rater = pd.DataFrame({"triplet_id": ["t1", "t2"], "annotator_id": ["r1", "r1"], "rating": [1, 5]})
+    assert math.isnan(krippendorff_alpha(single_rater))
+
+    disjoint = pd.DataFrame({"triplet_id": ["t1", "t2"], "annotator_id": ["r1", "r2"], "rating": [1, 5]})
+    assert math.isnan(krippendorff_alpha(disjoint))
+
+    constant = pd.DataFrame(
+        {"triplet_id": ["t1", "t1", "t2", "t2"], "annotator_id": ["r1", "r2", "r1", "r2"], "rating": [4, 4, 4, 4]}
+    )
+    assert krippendorff_alpha(constant) == 1.0
+
+    disagreement = pd.DataFrame(
+        {
+            "triplet_id": ["t1", "t1", "t2", "t2"],
+            "annotator_id": ["r1", "r2", "r1", "r2"],
+            "rating": [1, 5, 5, 1],
+        }
+    )
+    assert krippendorff_alpha(disagreement) < 0.0
 
 
 def test_filter_high_agreement_drops_noisy_triplets():

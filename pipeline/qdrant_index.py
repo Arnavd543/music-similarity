@@ -9,7 +9,9 @@ embeddings as the ablation baseline) into Qdrant.
 from __future__ import annotations
 
 import argparse
+import atexit
 import logging
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -35,30 +37,59 @@ def stable_point_id(track_id: str) -> int:
     return int.from_bytes(hashlib.md5(str(track_id).encode()).digest()[:8], "big") >> 1
 
 
-_LOCAL_CLIENT: QdrantClient | None = None
-_LOCAL_CLIENT_PATH: str | None = None
+_CLIENT_LOCK = threading.Lock()
+_CLIENT: QdrantClient | None = None
+_CLIENT_KEY: tuple | None = None
+
+
+def _client_key() -> tuple:
+    if QDRANT.local_path:
+        return ("local", QDRANT.local_path)
+    if QDRANT.url:
+        return ("url", QDRANT.url, QDRANT.api_key)
+    return ("host", QDRANT.host, QDRANT.port)
+
+
+def close_client() -> None:
+    """Close and clear the cached Qdrant client singleton."""
+    global _CLIENT, _CLIENT_KEY
+    with _CLIENT_LOCK:
+        if _CLIENT is not None:
+            try:
+                _CLIENT.close()
+            except Exception:  # noqa: BLE001
+                log.debug("Failed closing Qdrant client", exc_info=True)
+            _CLIENT = None
+            _CLIENT_KEY = None
+
+
+atexit.register(close_client)
 
 
 def get_client() -> QdrantClient:
-    """Local (embedded) mode is what Colab notebooks should use --
-    QdrantClient(path=...) needs no server process, just a directory,
-    which you point at mounted Drive so the index survives a runtime
-    recycle. Cloud/server modes are for the deployed app.
+    """Return a config-keyed QdrantClient singleton.
 
-    Embedded mode holds an exclusive file lock, so only ONE client may
-    exist per storage folder -- cache it as a module singleton so every
-    cell/module that calls get_client() shares the same instance instead
-    of hitting 'Storage folder ... already accessed'."""
-    global _LOCAL_CLIENT, _LOCAL_CLIENT_PATH
-    if QDRANT.local_path:
-        if _LOCAL_CLIENT is None or _LOCAL_CLIENT_PATH != QDRANT.local_path:
-            log.info("Using local Qdrant at %s (no server)", QDRANT.local_path)
-            _LOCAL_CLIENT = QdrantClient(path=QDRANT.local_path)
-            _LOCAL_CLIENT_PATH = QDRANT.local_path
-        return _LOCAL_CLIENT
-    if QDRANT.url:
-        return QdrantClient(url=QDRANT.url, api_key=QDRANT.api_key)
-    return QdrantClient(host=QDRANT.host, port=QDRANT.port)
+    Local (embedded) mode holds an exclusive file lock, and cloud/server modes
+    reuse HTTP/gRPC connection pools. Rotates and closes the previous client
+    when QDRANT config changes."""
+    global _CLIENT, _CLIENT_KEY
+    with _CLIENT_LOCK:
+        key = _client_key()
+        if _CLIENT is None or _CLIENT_KEY != key:
+            if _CLIENT is not None:
+                try:
+                    _CLIENT.close()
+                except Exception:  # noqa: BLE001
+                    log.debug("Failed closing rotated Qdrant client", exc_info=True)
+            if key[0] == "local":
+                log.info("Using local Qdrant at %s (no server)", QDRANT.local_path)
+                _CLIENT = QdrantClient(path=QDRANT.local_path)
+            elif key[0] == "url":
+                _CLIENT = QdrantClient(url=QDRANT.url, api_key=QDRANT.api_key)
+            else:
+                _CLIENT = QdrantClient(host=QDRANT.host, port=QDRANT.port)
+            _CLIENT_KEY = key
+        return _CLIENT
 
 
 def ensure_collection(client: QdrantClient, dim: int = MODEL.head_output_dim) -> None:
@@ -122,6 +153,8 @@ def upsert_tracks(client: QdrantClient, df: pd.DataFrame, batch_size: int = 256)
             for extra in ("path", "language", "title", "artist"):
                 if extra in row and row[extra] is not None and not (isinstance(row[extra], float) and np.isnan(row[extra])):
                     payload[extra] = str(row[extra])
+            if "is_upload" in row and row["is_upload"] is not None and not pd.isna(row["is_upload"]):
+                payload["is_upload"] = bool(row["is_upload"])
             points.append(
                 qmodels.PointStruct(
                     id=stable_point_id(row["track_id"]),

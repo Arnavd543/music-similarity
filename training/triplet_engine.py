@@ -78,43 +78,60 @@ def list_multitrack_songs(corpus_dir: Path, zip_root: str = "") -> list[str]:
     return sorted(p.name for p in corpus_dir.iterdir() if p.is_dir())
 
 
-def build_rhythm_triplet(anchor_id: str, donor_id: str, negative_id: str, difficulty: str) -> Triplet:
+def build_rhythm_triplet(
+    anchor_id: str,
+    donor_id: str,
+    negative_id: str,
+    difficulty: str,
+    source_corpus: str = "moisesdb",
+) -> Triplet:
     recipe = (
         f"keep anchor drums+bass (rhythm section); replace vocals/other with "
         f"donor={donor_id}'s vocals/other at strength={TIER_STRENGTH[difficulty]}"
     )
     return Triplet(
-        triplet_id=f"rhythm_{anchor_id}_{donor_id}_{difficulty}",
+        triplet_id=f"rhythm_{anchor_id}_{donor_id}_{negative_id}_{difficulty}",
         factor="rhythm",
         difficulty=difficulty,
         anchor_track_id=anchor_id,
         positive_track_id=f"{anchor_id}+drums_bass__{donor_id}+vocals_other",
         positive_recipe=recipe,
         negative_track_id=negative_id,
-        source_corpus="moisesdb",
+        source_corpus=source_corpus,
         donor_track_id=donor_id,
     )
 
 
-def build_melody_triplet(anchor_id: str, donor_id: str, negative_id: str, difficulty: str) -> Triplet:
+def build_melody_triplet(
+    anchor_id: str,
+    donor_id: str,
+    negative_id: str,
+    difficulty: str,
+    source_corpus: str = "moisesdb",
+) -> Triplet:
     recipe = (
         f"keep anchor bass+other (melody-carrying stems); replace drums/vocals with "
         f"donor={donor_id}'s drums/vocals at strength={TIER_STRENGTH[difficulty]}"
     )
     return Triplet(
-        triplet_id=f"melody_{anchor_id}_{donor_id}_{difficulty}",
+        triplet_id=f"melody_{anchor_id}_{donor_id}_{negative_id}_{difficulty}",
         factor="melody",
         difficulty=difficulty,
         anchor_track_id=anchor_id,
         positive_track_id=f"{anchor_id}+bass_other__{donor_id}+drums_vocals",
         positive_recipe=recipe,
         negative_track_id=negative_id,
-        source_corpus="moisesdb",
+        source_corpus=source_corpus,
         donor_track_id=donor_id,
     )
 
 
-def build_timbre_triplet(anchor_id: str, negative_id: str, difficulty: str) -> Triplet:
+def build_timbre_triplet(
+    anchor_id: str,
+    negative_id: str,
+    difficulty: str,
+    source_corpus: str = "moisesdb",
+) -> Triplet:
     recipe = f"same instrumentation, disjoint section, section-gap strength={TIER_STRENGTH[difficulty]}"
     return Triplet(
         triplet_id=f"timbre_{anchor_id}_{negative_id}_{difficulty}",
@@ -124,27 +141,53 @@ def build_timbre_triplet(anchor_id: str, negative_id: str, difficulty: str) -> T
         positive_track_id=f"{anchor_id}+section2",
         positive_recipe=recipe,
         negative_track_id=negative_id,
-        source_corpus="moisesdb",
+        source_corpus=source_corpus,
     )
 
 
 def generate_triplet_pool(
-    song_ids: list[str], n_per_factor: int = 2000, seed: int = 42
+    song_ids: list[str],
+    n_per_factor: int = 2000,
+    seed: int = 42,
+    source_corpus: str = "moisesdb",
 ) -> list[Triplet]:
+    if len(song_ids) < 3:
+        raise ValueError(f"Need at least 3 distinct songs to build triplets, got {len(song_ids)}")
+
     rng = random.Random(seed)
     triplets: list[Triplet] = []
+    seen_ids: set[str] = set()
+    max_attempts = max(n_per_factor * 20, 1000)
 
     for factor in FACTORS:
-        for _ in range(n_per_factor):
+        count = 0
+        attempts = 0
+        while count < n_per_factor and attempts < max_attempts:
+            attempts += 1
             anchor_id, donor_id, negative_id = rng.sample(song_ids, 3)
             difficulty = rng.choice(DIFFICULTY_TIERS)
             if factor == "rhythm":
-                t = build_rhythm_triplet(anchor_id, donor_id, negative_id, difficulty)
+                t = build_rhythm_triplet(
+                    anchor_id, donor_id, negative_id, difficulty, source_corpus=source_corpus
+                )
             elif factor == "melody":
-                t = build_melody_triplet(anchor_id, donor_id, negative_id, difficulty)
+                t = build_melody_triplet(
+                    anchor_id, donor_id, negative_id, difficulty, source_corpus=source_corpus
+                )
             else:
-                t = build_timbre_triplet(anchor_id, negative_id, difficulty)
+                t = build_timbre_triplet(
+                    anchor_id, negative_id, difficulty, source_corpus=source_corpus
+                )
+            if t.triplet_id in seen_ids:
+                continue
+            seen_ids.add(t.triplet_id)
             triplets.append(t)
+            count += 1
+        if count < n_per_factor:
+            log.warning(
+                "Exhausted unique %s triplets after %d attempts (%d/%d generated)",
+                factor, attempts, count, n_per_factor,
+            )
 
     return triplets
 
@@ -168,12 +211,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--zip-root", default="",
                         help="'train' for MUSDB18-HQ zip, 'moisesdb/moisesdb_v0.1' for MoisesDB zip")
+    parser.add_argument("--corpus", default="moisesdb",
+                        help="source corpus label written into each triplet (e.g. moisesdb, musdb18hq, slakh2100)")
     args = parser.parse_args()
 
     song_ids = list_multitrack_songs(args.corpus_dir, zip_root=args.zip_root)
     log.info("Found %d multitrack songs in %s", len(song_ids), args.corpus_dir)
 
-    triplets = generate_triplet_pool(song_ids, n_per_factor=args.n_per_factor, seed=args.seed)
+    triplets = generate_triplet_pool(
+        song_ids, n_per_factor=args.n_per_factor, seed=args.seed, source_corpus=args.corpus
+    )
     save_pool(triplets, args.out)
 
 
