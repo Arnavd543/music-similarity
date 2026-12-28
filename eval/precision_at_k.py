@@ -17,23 +17,13 @@ log = logging.getLogger(__name__)
 
 
 def build_tag_index(metadata_tsv: Path) -> dict[str, set[str]]:
-    """Manual TSV parse: MTG-Jamendo rows have a variable number of tag
-    fields after DURATION, which pandas/DictReader silently truncate to the
-    first tag -- that would quietly corrupt every precision@k number."""
-    import csv
+    """Delegate variable-width TSV parsing to pipeline.download_jamendo.read_track_ids."""
+    from pipeline.download_jamendo import read_track_ids
 
-    tag_index: dict[str, set[str]] = {}
-    with metadata_tsv.open(newline="", encoding="utf-8") as f:
-        reader = csv.reader(f, delimiter="\t")
-        header = next(reader)
-        n_fixed = header.index("TAGS") if "TAGS" in header else len(header) - 1
-        id_col = header.index("TRACK_ID")
-        for fields in reader:
-            if not fields:
-                continue
-            track_id = fields[id_col].replace("track_", "")
-            tag_index[track_id] = {t for t in fields[n_fixed:] if t}
-    return tag_index
+    return {
+        row["TRACK_ID"].replace("track_", ""): set(row["TAGS"])
+        for row in read_track_ids(metadata_tsv)
+    }
 
 
 def knn(query_id: str, embeddings: dict[str, np.ndarray], k: int) -> list[str]:
@@ -95,18 +85,6 @@ def precision_at_k(
             precisions.append(relevant / k)
 
     return float(np.mean(precisions)) if precisions else float("nan")
-
-
-def ablation_table(
-    variants: dict[str, dict[str, np.ndarray]], tag_index: dict[str, set[str]], k: int = 10
-) -> pd.DataFrame:
-    """variants: {"raw_whole_mix_mert": {track_id: vec}, "per_stem_mert": {...},
-    "trained_heads": {...}} -> the ablation table from the plan (§Phase 2 eval item 3)."""
-    rows = []
-    for name, embeddings in variants.items():
-        p = precision_at_k(embeddings, tag_index, k=k)
-        rows.append({"variant": name, f"precision@{k}": p})
-    return pd.DataFrame(rows)
 
 
 def main() -> None:

@@ -47,8 +47,6 @@ def fetch_name_map(cache_path: Path | None = None) -> dict[str, dict[str, str]]:
 
 def stamp_names(client, names: dict[str, dict[str, str]], batch_size: int = 256) -> int:
     """Scroll every point in the tracks collection and set title/artist payload."""
-    from qdrant_client.http import models as qmodels
-
     updated, offset = 0, None
     while True:
         points, offset = client.scroll(

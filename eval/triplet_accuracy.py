@@ -54,11 +54,6 @@ def triplet_accuracy(
     return summary
 
 
-def load_triplets(path: Path) -> list[dict]:
-    with path.open() as f:
-        return [json.loads(line) for line in f]
-
-
 def main() -> None:
     import argparse
 
@@ -72,7 +67,8 @@ def main() -> None:
 
     import pandas as pd
 
-    triplets = load_triplets(args.triplets)
+    with args.triplets.open() as f:
+        triplets = [json.loads(line) for line in f]
     df = pd.read_parquet(args.embeddings)
     embeddings = {
         str(row["track_id"]): np.asarray(row["embedding"]) for _, row in df.iterrows()

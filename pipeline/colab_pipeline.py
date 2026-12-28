@@ -100,51 +100,26 @@ def estimate_feasible_tracks(
     return int(usable_seconds / seconds_per_track)
 
 
-def mount_drive(mount_point: str = "/content/drive") -> Path:
-    """Mounts Google Drive if running in Colab; no-ops (and just returns the
-    path) if the mount already exists, so re-running a cell is safe."""
-    try:
-        from google.colab import drive  # type: ignore
-
-        drive.mount(mount_point)
-    except ImportError:
-        log.warning("Not running in Colab (or google.colab unavailable) -- skipping drive.mount")
-    return Path(mount_point)
-
-
-def setup_colab(
-    drive_root: str = "/content/drive/MyDrive/music-similarity",
-    mount_point: str = "/content/drive",
-) -> Path:
-    """One-call setup for the top of a Colab notebook: mounts Drive and
-    repoints PATHS/QDRANT at a persistent folder under it. Returns the
-    resolved drive_root so callers can use it directly."""
-    from pipeline.config import configure_for_colab
-
-    mount_drive(mount_point)
-    root = Path(drive_root)
-    root.mkdir(parents=True, exist_ok=True)
-    configure_for_colab(root)
-    log.info("Colab data root: %s", root)
-    log.info(gpu_report())
-    return root
-
-
-def _load_completed_ids(manifest_path: Path) -> set[str]:
-    if not manifest_path.exists():
-        return set()
-    done = set()
-    with manifest_path.open() as f:
+def _iter_jsonl(path: Path):
+    if not path.exists():
+        return
+    with path.open() as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                row = json.loads(line)
-                done.add(row["track_id"])
-            except (json.JSONDecodeError, KeyError):
+                yield json.loads(line)
+            except json.JSONDecodeError:
                 continue
-    return done
+
+
+def _load_completed_ids(manifest_path: Path) -> set[str]:
+    return {
+        row["track_id"]
+        for row in _iter_jsonl(manifest_path)
+        if isinstance(row, dict) and "track_id" in row
+    }
 
 
 def _append_row(manifest_path: Path, row: dict) -> None:
@@ -169,11 +144,9 @@ def process_one_track(
     embedder,
     scratch_dir: Path,
     device: str,
-    keep_lyrics_vocal_stem: bool = False,
 ) -> dict:
     """Separate, embed, and immediately clean up. Returns one manifest row:
-    {track_id, embeddings: {stem: [floats]}, vocal_stem_path (optional, only
-    kept transiently if a caller wants to run Whisper on it before cleanup)}."""
+    {track_id, embeddings: {stem: [floats]}}."""
     import torchaudio
     from demucs.audio import save_audio
 
@@ -186,28 +159,20 @@ def process_one_track(
     stems = load_and_separate(audio_path, demucs_model, device)
 
     embeddings = {}
-    vocal_stem_path = None
-    for name, source in stems.items():
-        if _stem_is_silent(source):
-            continue
-        stem_wav_path = track_scratch / f"{name}.wav"
-        save_audio(source, str(stem_wav_path), demucs_model.samplerate)
+    try:
+        for name, source in stems.items():
+            if _stem_is_silent(source):
+                continue
+            stem_wav_path = track_scratch / f"{name}.wav"
+            save_audio(source, str(stem_wav_path), demucs_model.samplerate)
 
-        stem_tensor, stem_sr = torchaudio.load(str(stem_wav_path))
-        embeddings[name] = embedder.embed(stem_tensor, stem_sr).tolist()
-
-        if name == "vocals" and keep_lyrics_vocal_stem:
-            vocal_stem_path = stem_wav_path  # caller cleans this up after Whisper
-        else:
+            stem_tensor, stem_sr = torchaudio.load(str(stem_wav_path))
+            embeddings[name] = embedder.embed(stem_tensor, stem_sr).tolist()
             stem_wav_path.unlink(missing_ok=True)
-
-    if not keep_lyrics_vocal_stem:
+    finally:
         shutil.rmtree(track_scratch, ignore_errors=True)
 
-    row = {"track_id": track_id, "embeddings": embeddings}
-    if vocal_stem_path:
-        row["_vocal_stem_scratch_dir"] = str(track_scratch)  # caller must clean up
-    return row
+    return {"track_id": track_id, "embeddings": embeddings}
 
 
 def run_streaming_ingest(
@@ -270,14 +235,12 @@ def process_one_track_with_positive(
     Returns (anchor_row, positive_row), each shaped like
     {"track_id": ..., "embeddings": {stem: [floats]}}.
     """
-    from training.augmentations import make_melody_positive, make_rhythm_positive, make_vocal_positive  # noqa: F401
+    from training.augmentations import make_melody_positive, make_rhythm_positive, make_vocal_positive
 
     from pipeline.demucs_stems import load_and_separate
 
     # Track id: '123__a' (two-segment download) normalizes to '123'.
     track_id = audio_path.stem.removesuffix("__a")
-    track_scratch = scratch_dir / track_id
-    track_scratch.mkdir(parents=True, exist_ok=True)
 
     model_sr = demucs_model.samplerate
     stems = load_and_separate(audio_path, demucs_model, device)
@@ -314,10 +277,6 @@ def process_one_track_with_positive(
         else:
             augmented = raw
         positive_embeddings[name] = embedder.embed(augmented, model_sr).tolist()
-
-    shutil.rmtree(track_scratch, ignore_errors=True)
-    for wav_path in scratch_dir.glob(f"{track_id}*"):
-        wav_path.unlink(missing_ok=True)
 
     anchor_row = {"track_id": track_id, "embeddings": anchor_embeddings}
     positive_row = {"track_id": track_id, "embeddings": positive_embeddings}
@@ -450,18 +409,11 @@ def lyrics_manifest_to_vectors(lyrics_manifest_path: Path, out_parquet: Path) ->
 
     from pipeline.lyrics import embed_lyrics
 
-    rows = []
-    with lyrics_manifest_path.open() as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                r = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if r.get("lyrics_text"):
-                rows.append({"track_id": r["track_id"], "lyrics_text": r["lyrics_text"]})
+    rows = [
+        {"track_id": r["track_id"], "lyrics_text": r["lyrics_text"]}
+        for r in _iter_jsonl(lyrics_manifest_path)
+        if r.get("lyrics_text")
+    ]
 
     df = pd.DataFrame(rows).drop_duplicates(subset="track_id", keep="last")
     log.info("Embedding lyrics for %d tracks with text", len(df))
@@ -481,26 +433,13 @@ def manifest_to_parquet(manifest_path: Path, out_parquet: Path) -> Path:
     import pandas as pd
 
     rows = []
-    skipped = 0
-    with manifest_path.open() as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            # Tolerate corrupt lines (e.g. a partial write from a crashed/
-            # over-quota session), same as _load_completed_ids: any track
-            # with a corrupt row was re-ingested on resume, so a clean
-            # duplicate of it exists later in the file.
-            try:
-                record = json.loads(line)
-                stems = record["embeddings"].items()
-            except (json.JSONDecodeError, KeyError, AttributeError):
-                skipped += 1
-                continue
-            for stem, emb in stems:
-                rows.append({"track_id": record["track_id"], "stem": stem, "embedding": emb})
-    if skipped:
-        log.warning("Skipped %d corrupt manifest line(s) in %s", skipped, manifest_path)
+    for record in _iter_jsonl(manifest_path):
+        try:
+            stems = record["embeddings"].items()
+        except (KeyError, AttributeError):
+            continue
+        for stem, emb in stems:
+            rows.append({"track_id": record["track_id"], "stem": stem, "embedding": emb})
 
     out_parquet.parent.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(rows)

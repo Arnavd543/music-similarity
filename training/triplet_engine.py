@@ -78,7 +78,12 @@ def list_multitrack_songs(corpus_dir: Path, zip_root: str = "") -> list[str]:
     return sorted(p.name for p in corpus_dir.iterdir() if p.is_dir())
 
 
-def build_rhythm_triplet(
+def _build_swap_triplet(
+    factor: str,
+    keep_label: str,
+    keep_desc: str,
+    swap_label: str,
+    swap_desc: str,
     anchor_id: str,
     donor_id: str,
     negative_id: str,
@@ -86,19 +91,33 @@ def build_rhythm_triplet(
     source_corpus: str = "moisesdb",
 ) -> Triplet:
     recipe = (
-        f"keep anchor drums+bass (rhythm section); replace vocals/other with "
-        f"donor={donor_id}'s vocals/other at strength={TIER_STRENGTH[difficulty]}"
+        f"keep anchor {keep_desc}; replace {swap_desc} with "
+        f"donor={donor_id}'s {swap_desc} at strength={TIER_STRENGTH[difficulty]}"
     )
     return Triplet(
-        triplet_id=f"rhythm_{anchor_id}_{donor_id}_{negative_id}_{difficulty}",
-        factor="rhythm",
+        triplet_id=f"{factor}_{anchor_id}_{donor_id}_{negative_id}_{difficulty}",
+        factor=factor,
         difficulty=difficulty,
         anchor_track_id=anchor_id,
-        positive_track_id=f"{anchor_id}+drums_bass__{donor_id}+vocals_other",
+        positive_track_id=f"{anchor_id}+{keep_label}__{donor_id}+{swap_label}",
         positive_recipe=recipe,
         negative_track_id=negative_id,
         source_corpus=source_corpus,
         donor_track_id=donor_id,
+    )
+
+
+def build_rhythm_triplet(
+    anchor_id: str,
+    donor_id: str,
+    negative_id: str,
+    difficulty: str,
+    source_corpus: str = "moisesdb",
+) -> Triplet:
+    return _build_swap_triplet(
+        "rhythm", "drums_bass", "drums+bass (rhythm section)",
+        "vocals_other", "vocals/other",
+        anchor_id, donor_id, negative_id, difficulty, source_corpus=source_corpus,
     )
 
 
@@ -109,20 +128,10 @@ def build_melody_triplet(
     difficulty: str,
     source_corpus: str = "moisesdb",
 ) -> Triplet:
-    recipe = (
-        f"keep anchor bass+other (melody-carrying stems); replace drums/vocals with "
-        f"donor={donor_id}'s drums/vocals at strength={TIER_STRENGTH[difficulty]}"
-    )
-    return Triplet(
-        triplet_id=f"melody_{anchor_id}_{donor_id}_{negative_id}_{difficulty}",
-        factor="melody",
-        difficulty=difficulty,
-        anchor_track_id=anchor_id,
-        positive_track_id=f"{anchor_id}+bass_other__{donor_id}+drums_vocals",
-        positive_recipe=recipe,
-        negative_track_id=negative_id,
-        source_corpus=source_corpus,
-        donor_track_id=donor_id,
+    return _build_swap_triplet(
+        "melody", "bass_other", "bass+other (melody-carrying stems)",
+        "drums_vocals", "drums/vocals",
+        anchor_id, donor_id, negative_id, difficulty, source_corpus=source_corpus,
     )
 
 

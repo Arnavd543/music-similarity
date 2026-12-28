@@ -155,3 +155,45 @@ def test_rhythm_melody_skip_when_kept_or_swapped_missing(tmp_path, monkeypatch, 
             }
             assert not tr.render_triplet(t, source, "musdb", tmp_path / f"skip_{factor}", sr=sr)
     assert "Skipping" in caplog.text
+
+
+def test_song_source_zip_lru_and_cleanup(tmp_path):
+    import io
+    import json
+    import zipfile
+
+    sr = 100
+    zip_path = tmp_path / "musdb_mini.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for song in ("song_a", "song_b", "song_c"):
+            for stem in ("drums", "bass", "vocals", "other"):
+                buf = io.BytesIO()
+                sf.write(buf, np.ones(sr * 35, dtype=np.float32) * 0.1, sr, format="WAV")
+                zf.writestr(f"train/{song}/{stem}.wav", buf.getvalue())
+
+    with tr.SongSource(zip_path, zip_root="train", cache_songs=2) as src:
+        cache_dir = src._cache_dir
+        assert src.list_songs() == ["song_a", "song_b", "song_c"]
+        d_a = src.song_dir("song_a")
+        d_b = src.song_dir("song_b")
+        assert d_a.exists() and d_b.exists()
+        d_c = src.song_dir("song_c")
+        assert d_c.exists() and not d_a.exists()  # song_a evicted by cache_songs=2
+    assert not cache_dir.exists()  # cleaned up on context exit
+
+    pool_path = tmp_path / "pool.jsonl"
+    pool_path.write_text(
+        json.dumps({
+            "triplet_id": "rhythm_song_a_song_b_song_c_easy",
+            "factor": "rhythm",
+            "difficulty": "easy",
+            "anchor_track_id": "song_a",
+            "donor_track_id": "song_b",
+            "negative_track_id": "song_c",
+            "positive_track_id": "song_a__song_b+vocals_other",
+        }) + "\n"
+    )
+    out_dir = tmp_path / "rendered"
+    ok, total = tr.render_pool(pool_path, zip_path, "musdb", out_dir, zip_root="train", cache_songs=2)
+    assert (ok, total) == (1, 1)
+    assert (out_dir / "rhythm_song_a_song_b_song_c_easy" / "negative.wav").exists()

@@ -18,7 +18,6 @@ import logging
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import torch
 
 from pipeline.config import MODEL, PATHS, STEM_NAMES
@@ -111,6 +110,7 @@ def main() -> None:
     parser.add_argument("--num-shards", type=int, default=1)
     args = parser.parse_args()
 
+    import pandas as pd
     import torchaudio
 
     embedder = MertEmbedder(args.model)

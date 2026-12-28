@@ -38,10 +38,12 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from pipeline.config import STEM_NAMES
+from training.triplet_engine import TIER_STRENGTH
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-CANONICAL_STEMS = ("drums", "bass", "vocals", "other")
 # Rhythm-positive swap set: vocals/other only. Bass stays with the anchor's
 # drums (rhythm section) -- swapping a donor's bass in independently clashes
 # against the anchor's actual groove (kick-bass lock, walking bass, etc.)
@@ -55,7 +57,6 @@ RHYTHM_SWAP_STEMS = ("vocals", "other")
 # construction, which a raw-untrained-MERT diagnostic showed was invisible
 # to the pipeline's time-mean-pooled features (July 24).
 MELODY_SWAP_STEMS = ("drums", "vocals")
-TIER_STRENGTH = {"easy": 0.3, "medium": 0.6, "hard": 0.9}
 TARGET_RMS = 0.1
 SEGMENT_SECONDS = 30.0
 
@@ -86,7 +87,7 @@ def _resample(x: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
 def load_stems_musdb(song_dir: Path, sr: int = 44100) -> dict[str, np.ndarray]:
     """MUSDB18-HQ layout: <song>/{drums,bass,vocals,other}.wav"""
     stems = {}
-    for name in CANONICAL_STEMS:
+    for name in STEM_NAMES:
         p = song_dir / f"{name}.wav"
         if p.exists():
             x, file_sr = _read_wav(p)
@@ -123,18 +124,44 @@ class SongSource:
     into a bounded extraction cache, so a 100GB corpus never needs to be
     fully extracted (only `cache_songs` songs' stems exist on disk at once)."""
 
-    def __init__(self, corpus_path: Path, zip_root: str = "", cache_songs: int = 4):
+    def __init__(self, corpus_path: Path, zip_root: str = "", cache_songs: int = 16):
         self.corpus_path = corpus_path
         self.zip_root = zip_root.strip("/")
         self.cache_songs = cache_songs
         self._zip = None
         self._cache_dir: Path | None = None
         self._lru: list[str] = []
+        self._members_by_song: dict[str, list[str]] = {}
         if corpus_path.suffix.lower() == ".zip":
             import zipfile
 
             self._zip = zipfile.ZipFile(corpus_path)
             self._cache_dir = Path(tempfile.mkdtemp(prefix="triplet_zip_cache_"))
+            depth = self.zip_root.count("/") + 1 if self.zip_root else 0
+            root_prefix = f"{self.zip_root}/" if self.zip_root else ""
+            for name in self._zip.namelist():
+                if root_prefix and not name.startswith(root_prefix):
+                    continue
+                parts = name.strip("/").split("/")
+                if len(parts) > depth and parts[depth]:
+                    self._members_by_song.setdefault(parts[depth], []).append(name)
+
+    def __enter__(self) -> "SongSource":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._zip is not None:
+            self._zip.close()
+            self._zip = None
+        if self._cache_dir is not None:
+            import shutil
+
+            shutil.rmtree(self._cache_dir, ignore_errors=True)
+            self._cache_dir = None
+        self._lru.clear()
 
     def _prefix(self, song_id: str) -> str:
         return f"{self.zip_root}/{song_id}/" if self.zip_root else f"{song_id}/"
@@ -142,20 +169,14 @@ class SongSource:
     def list_songs(self) -> list[str]:
         if self._zip is None:
             return sorted(p.name for p in self.corpus_path.iterdir() if p.is_dir())
-        depth = self.zip_root.count("/") + 1 if self.zip_root else 0
-        songs = set()
-        for n in self._zip.namelist():
-            parts = n.strip("/").split("/")
-            if len(parts) > depth and (not self.zip_root or n.startswith(self.zip_root + "/")):
-                songs.add(parts[depth])
-        return sorted(s for s in songs if s)
+        return sorted(self._members_by_song)
 
     def song_dir(self, song_id: str) -> Path:
         if self._zip is None:
             return self.corpus_path / song_id
         dest = self._cache_dir / self._prefix(song_id)
         if not dest.exists():
-            members = [n for n in self._zip.namelist() if n.startswith(self._prefix(song_id))]
+            members = self._members_by_song.get(song_id, [])
             self._zip.extractall(self._cache_dir, members=members)
             self._lru.append(song_id)
             while len(self._lru) > self.cache_songs:
@@ -274,18 +295,22 @@ def render_triplet(
 
 def render_pool(
     pool_path: Path, corpus_dir: Path, corpus: str, out_dir: Path, zip_root: str = "",
-    timbre_positive_mode: str = "cross_section",
+    timbre_positive_mode: str = "cross_section", cache_songs: int = 16,
 ) -> tuple[int, int]:
     from tqdm import tqdm
 
-    source = SongSource(corpus_dir, zip_root=zip_root)
     triplets = [json.loads(line) for line in pool_path.open() if line.strip()]
+    # Group by anchor_track_id so consecutive triplets hit the local /tmp LRU cache
+    # instead of re-fetching the same anchor over Google Drive FUSE. Deterministic
+    # because render_triplet seeds its RNG from triplet_id independently.
+    triplets.sort(key=lambda t: t.get("anchor_track_id", ""))
     ok = 0
-    for t in tqdm(triplets, desc="rendering", unit="triplet"):
-        try:
-            ok += render_triplet(t, source, corpus, out_dir, timbre_positive_mode=timbre_positive_mode)
-        except Exception:
-            log.exception("Failed rendering %s", t.get("triplet_id"))
+    with SongSource(corpus_dir, zip_root=zip_root, cache_songs=cache_songs) as source:
+        for t in tqdm(triplets, desc="rendering", unit="triplet"):
+            try:
+                ok += render_triplet(t, source, corpus, out_dir, timbre_positive_mode=timbre_positive_mode)
+            except Exception:
+                log.exception("Failed rendering %s", t.get("triplet_id"))
     return ok, len(triplets)
 
 
@@ -298,6 +323,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--zip-root", default="",
                         help="path inside the zip to the song dirs, e.g. 'train' (MUSDB18-HQ) or 'moisesdb/moisesdb_v0.1' (MoisesDB)")
+    parser.add_argument("--cache-songs", type=int, default=16,
+                        help="max songs cached in local /tmp when reading from a .zip (raise on Drive FUSE)")
     parser.add_argument("--timbre-positive-mode", default="cross_section",
                         choices=["cross_section", "sub_window"],
                         help="ablation: 'sub_window' nests the timbre positive inside the "
@@ -307,7 +334,7 @@ def main() -> None:
 
     ok, total = render_pool(
         args.pool, args.corpus_dir, args.corpus, args.out, zip_root=args.zip_root,
-        timbre_positive_mode=args.timbre_positive_mode,
+        timbre_positive_mode=args.timbre_positive_mode, cache_songs=args.cache_songs,
     )
     log.info("Rendered %d/%d triplets to %s", ok, total, args.out)
 

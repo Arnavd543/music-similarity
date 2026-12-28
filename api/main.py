@@ -136,7 +136,7 @@ def search(req: SearchRequest) -> SearchResponse:
 
     start = time.perf_counter()
     try:
-        results, latency_ms = search_similar(req.seed_track_id, weights, top_k=req.top_k)
+        results, _ = search_similar(req.seed_track_id, weights, top_k=req.top_k)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     total_ms = (time.perf_counter() - start) * 1000
@@ -212,13 +212,6 @@ def _process_upload(job_id: str, audio_path: str) -> None:
 
 
 _modal_calls: dict[str, object] = {}
-
-
-def _modal_ingest_fn():
-    import modal
-
-    lookup = getattr(modal.Function, "from_name", None) or modal.Function.lookup
-    return lookup("music-similarity-upload", "ingest_upload")
 
 
 def _require_upload_auth(request: Request) -> None:
@@ -301,7 +294,10 @@ async def upload(
     if os.getenv("USE_MODAL_UPLOAD"):
         # serverless GPU path (deploy/modal_upload.py); ~30s of T4 per track
         try:
-            call = _modal_ingest_fn().spawn(contents, job_id)
+            import modal
+
+            fn = modal.Function.from_name("music-similarity-upload", "ingest_upload")
+            call = fn.spawn(contents, job_id)
             _modal_calls[job_id] = call
             status.status = "processing"
         except Exception as exc:  # noqa: BLE001

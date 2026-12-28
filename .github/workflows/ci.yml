@@ -38,7 +38,7 @@ jobs:
           python-version: "3.12"
       - name: Install CPU PyTorch and test deps
         run: |
-          pip install pytest numpy pandas
+          pip install pytest numpy
           pip install --index-url https://download.pytorch.org/whl/cpu torch
       - name: Torch unit tests (no GPU/model downloads)
         run: pytest tests/test_losses.py tests/test_aspect_heads.py tests/test_mert_embed.py -q

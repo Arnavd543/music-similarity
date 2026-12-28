@@ -17,11 +17,7 @@ import random
 import numpy as np
 import pandas as pd
 
-
-def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
-    a = a / (np.linalg.norm(a) + 1e-8)
-    b = b / (np.linalg.norm(b) + 1e-8)
-    return float(a @ b)
+from eval.triplet_accuracy import cosine_sim
 
 
 def aspect_correlation(

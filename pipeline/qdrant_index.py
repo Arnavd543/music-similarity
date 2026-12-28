@@ -13,11 +13,14 @@ import atexit
 import logging
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qmodels
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from pipeline.config import ASPECTS, MODEL, PATHS, QDRANT
 
@@ -125,10 +128,14 @@ def load_aspect_table(embeddings_path: Path) -> pd.DataFrame:
     """Expects a parquet with columns: track_id, rhythm, melody, timbre, vocal, lyric
     (each an array of floats) -- i.e. already-projected aspect vectors, produced by
     training/aspect_heads.py's `project_all` + pipeline/lyrics.py for the lyric column."""
+    import pandas as pd
+
     return pd.read_parquet(embeddings_path)
 
 
 def upsert_tracks(client: QdrantClient, df: pd.DataFrame, batch_size: int = 256) -> None:
+    import pandas as pd
+
     n = len(df)
     for start in range(0, n, batch_size):
         chunk = df.iloc[start : start + batch_size]

@@ -17,14 +17,12 @@ from __future__ import annotations
 import argparse
 import csv
 import logging
-import os
-import shutil
 from pathlib import Path
 
 import requests
 from tqdm import tqdm
 
-from pipeline.config import PATHS
+from pipeline.config import MODEL, PATHS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -104,9 +102,6 @@ def track_audio_url(track_row: dict) -> str:
     return f"{RAW_30S_BASE}/{folder}/{track_id}.mp3"
 
 
-SEGMENT_SECONDS = 30  # keep only excerpt(s); full Jamendo tracks are ~20MB each
-
-
 def _probe_duration(src: Path) -> float | None:
     import subprocess
 
@@ -121,7 +116,7 @@ def _probe_duration(src: Path) -> float | None:
         return None
 
 
-def _crop(src: Path, dest: Path, start: float, seconds: int = SEGMENT_SECONDS) -> bool:
+def _crop(src: Path, dest: Path, start: float, seconds: int = MODEL.segment_seconds) -> bool:
     """Crop with ffmpeg stream copy (no re-encode, ~instant)."""
     import subprocess
 
@@ -136,14 +131,14 @@ def _crop(src: Path, dest: Path, start: float, seconds: int = SEGMENT_SECONDS) -
         return False
 
 
-def _crop_center(src: Path, dest: Path, seconds: int = SEGMENT_SECONDS) -> bool:
+def _crop_center(src: Path, dest: Path, seconds: int = MODEL.segment_seconds) -> bool:
     duration = _probe_duration(src)
     if duration is None:
         return False
     return _crop(src, dest, max(0.0, (duration - seconds) / 2), seconds)
 
 
-def _crop_two_segments(src: Path, dest_a: Path, dest_b: Path, seconds: int = SEGMENT_SECONDS) -> bool:
+def _crop_two_segments(src: Path, dest_a: Path, dest_b: Path, seconds: int = MODEL.segment_seconds) -> bool:
     """Two *disjoint* segments (centers of the 1st and 2nd half) for
     cross-section positive pairs. Falls back to a single center crop
     (dest_a only) when the track is too short for disjoint segments."""
@@ -188,13 +183,7 @@ def _download_one(row: dict, out_dir: Path, two_segments: bool = False) -> bool:
         ok = _crop_center(tmp, out_dir / f"{track_id}.mp3")
 
     if ok:
-        keep_dir = os.getenv("MS_KEEP_FULL_AUDIO_DIR")
-        if keep_dir:
-            full_dest = Path(keep_dir) / f"{track_id}.mp3"
-            full_dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(tmp), str(full_dest))
-        else:
-            tmp.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
     else:
         log.warning("ffmpeg crop failed for %s -- keeping full-length file", track_id)
         tmp.rename(out_dir / (f"{track_id}__a.mp3" if two_segments else f"{track_id}.mp3"))

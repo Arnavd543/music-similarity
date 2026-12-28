@@ -63,17 +63,25 @@ def load_heads(
     return heads
 
 
+def _pool_stems(
+    stem_embeddings: dict[str, list[float]],
+    factor: str,
+    stems_override: list[str] | None = None,
+) -> torch.Tensor:
+    stems = stems_override or ASPECT_STEM_MAP[factor]
+    available = [torch.tensor(stem_embeddings[s]) for s in stems if s in stem_embeddings]
+    if not available:
+        raise ValueError(f"none of {stems} present for factor={factor}")
+    return torch.stack(available, dim=0).mean(dim=0)
+
+
 def project(
     stem_embeddings: dict[str, list[float]],
     factor: str,
     head: AspectHead,
     stems_override: list[str] | None = None,
 ) -> list[float]:
-    stems = stems_override or ASPECT_STEM_MAP[factor]
-    available = [torch.tensor(stem_embeddings[s]) for s in stems if s in stem_embeddings]
-    if not available:
-        raise ValueError(f"none of {stems} present for factor={factor}")
-    pooled = torch.stack(available, dim=0).mean(dim=0)
+    pooled = _pool_stems(stem_embeddings, factor, stems_override)
     with torch.no_grad():
         return head(pooled.unsqueeze(0)).squeeze(0).tolist()
 
@@ -89,26 +97,7 @@ def pool_raw(
     untrained embeddings score just as high as the trained heads, the
     benchmark isn't measuring what it's supposed to -- see CLAUDE.md,
     Paper track state, July 23 pilot numbers)."""
-    stems = stems_override or ASPECT_STEM_MAP[factor]
-    available = [torch.tensor(stem_embeddings[s]) for s in stems if s in stem_embeddings]
-    if not available:
-        raise ValueError(f"none of {stems} present for factor={factor}")
-    return torch.stack(available, dim=0).mean(dim=0).tolist()
-
-
-def _load_completed_ids(manifest_path: Path) -> set[str]:
-    if not manifest_path.exists():
-        return set()
-    done = set()
-    for line in manifest_path.open():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            done.add(json.loads(line)["triplet_id"])
-        except (json.JSONDecodeError, KeyError):
-            continue  # partial write from a crashed session; skip, will be retried
-    return done
+    return _pool_stems(stem_embeddings, factor, stems_override).tolist()
 
 
 def _manifest_to_rows(manifest_path: Path) -> tuple[list[dict], list[dict]]:
@@ -156,8 +145,8 @@ def embed_pool(
     emb_rows: list[dict] = []
     remapped: list[dict] = []
     if manifest_path and manifest_path.exists():
-        done_ids = _load_completed_ids(manifest_path)
         emb_rows, remapped = _manifest_to_rows(manifest_path)
+        done_ids = {r["triplet_id"] for r in remapped}
         if done_ids:
             log.info("Resuming: %d/%d triplets already in manifest", len(done_ids), len(triplets))
 

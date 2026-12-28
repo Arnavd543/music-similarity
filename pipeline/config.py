@@ -84,7 +84,6 @@ class ModelConfig:
     whisper_model: str = os.getenv("MS_WHISPER_MODEL", "large-v3-turbo")
     head_hidden_dim: int = 256
     head_output_dim: int = 128
-    sample_rate: int = 24000  # MERT's native input rate
     segment_seconds: int = 30
 
 

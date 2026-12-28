@@ -2,7 +2,6 @@ import importlib
 import sys
 
 import numpy as np
-import pytest
 import torch
 
 import pipeline.mert_embed as mert_embed

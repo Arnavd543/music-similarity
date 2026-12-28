@@ -20,21 +20,9 @@ the MERT embedding step -- augment first, embed second.
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
 
 import torch
 import torchaudio
-
-
-@dataclass
-class AugmentedPair:
-    anchor: torch.Tensor
-    positive: torch.Tensor
-    aspect: str
-
-
-def pitch_shift(wav: torch.Tensor, sr: int, n_steps: float) -> torch.Tensor:
-    return torchaudio.functional.pitch_shift(wav, sr, n_steps=n_steps)
 
 
 def tempo_warp(wav: torch.Tensor, sr: int, rate: float) -> torch.Tensor:
@@ -78,12 +66,6 @@ def make_melody_positive(melodic_stem: torch.Tensor, sr: int) -> torch.Tensor:
     return tempo_warp(melodic_stem, sr, rate)
 
 
-def make_timbre_positive(mix_wav: torch.Tensor, sr: int, seconds: float = 10.0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two disjoint segments of the same track -> same instrumentation (positive pair)."""
-    seg_a = random_segment(mix_wav, sr, seconds)
-    seg_b = random_segment(mix_wav, sr, seconds)
-    return seg_a, seg_b
-
-
 def make_vocal_positive(vocal_wav: torch.Tensor, sr: int, seconds: float = 10.0) -> tuple[torch.Tensor, torch.Tensor]:
-    return make_timbre_positive(vocal_wav, sr, seconds)
+    """Two disjoint segments of the same vocal stem -> same singer/timbre (positive pair)."""
+    return random_segment(vocal_wav, sr, seconds), random_segment(vocal_wav, sr, seconds)

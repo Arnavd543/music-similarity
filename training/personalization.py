@@ -31,9 +31,7 @@ def _vectorize(sims: dict[str, float]) -> np.ndarray:
     return np.array([sims.get(a, 0.0) for a in ASPECTS], dtype=np.float64)
 
 
-def fit_user_weights(
-    judgments: list[PairwiseJudgment], prior_weights: np.ndarray | None = None
-) -> dict[str, float]:
+def fit_user_weights(judgments: list[PairwiseJudgment]) -> dict[str, float]:
     """Returns a non-negative, sum-to-1 weight per aspect (so it plugs
     directly into the slider UI / server-side fusion score)."""
     if len(judgments) < MIN_JUDGMENTS:
