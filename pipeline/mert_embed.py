@@ -32,18 +32,73 @@ class MertEmbedder:
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.processor = Wav2Vec2FeatureExtractor.from_pretrained(model_name, trust_remote_code=True)
-        self.model = AutoModel.from_pretrained(model_name, trust_remote_code=True).to(self.device)
+        self.model = AutoModel.from_pretrained(
+            model_name, trust_remote_code=True, output_hidden_states=True
+        ).to(self.device)
+        self.model.config.output_hidden_states = True
         self.model.eval()
         self.sample_rate = self.processor.sampling_rate
+        self._use_layer_hooks = False
+
+    def _forward_all_hidden_states(self, inputs) -> tuple[torch.Tensor, ...]:
+        """Return tuple of all layer hidden states (13 tensors for MERT-v1-95M).
+
+        In transformers >=5, custom trust_remote_code MERTModel can return
+        outputs.hidden_states=None even when output_hidden_states=True. When
+        that happens, capture the exact same 13 states via forward hooks on
+        encoder.layers (input to layer 0 + each layer's output, with the final
+        entry taken from outputs.last_hidden_state so final layer norm matches).
+        """
+        if not self._use_layer_hooks:
+            outputs = self.model(**inputs, output_hidden_states=True)
+            if outputs.hidden_states is not None:
+                return outputs.hidden_states
+            self._use_layer_hooks = True
+            log.warning(
+                "MERTModel returned hidden_states=None; falling back to encoder layer hooks"
+            )
+
+        captured: list[torch.Tensor] = []
+        handles = []
+        layers = getattr(getattr(self.model, "encoder", None), "layers", None)
+        if layers:
+            def _pre_hook(_mod, args):
+                if args:
+                    captured.append(args[0])
+
+            def _layer_hook(_mod, _args, out):
+                captured.append(out[0] if isinstance(out, tuple) else out)
+
+            handles.append(layers[0].register_forward_pre_hook(_pre_hook))
+            for layer in layers:
+                handles.append(layer.register_forward_hook(_layer_hook))
+        try:
+            outputs = self.model(**inputs, output_hidden_states=True)
+        finally:
+            for h in handles:
+                h.remove()
+
+        if outputs.hidden_states is not None:
+            return outputs.hidden_states
+        if captured:
+            # Replace final layer's un-normed output with last_hidden_state when shapes match
+            if (
+                hasattr(outputs, "last_hidden_state")
+                and outputs.last_hidden_state is not None
+                and captured[-1].shape == outputs.last_hidden_state.shape
+            ):
+                captured[-1] = outputs.last_hidden_state
+            return tuple(captured)
+        return (outputs.last_hidden_state,)
 
     @torch.no_grad()
     def _embed_chunk(self, chunk: torch.Tensor) -> torch.Tensor:
         inputs = self.processor(
             chunk.detach().cpu().numpy(), sampling_rate=self.sample_rate, return_tensors="pt"
         ).to(self.device)
-        outputs = self.model(**inputs, output_hidden_states=True)
+        hidden_states = self._forward_all_hidden_states(inputs)
         # (num_layers=13, time, 768) -> mean over layers, then over time
-        hidden = torch.stack(outputs.hidden_states, dim=1).squeeze(0)  # (13, T, 768)
+        hidden = torch.stack(hidden_states, dim=1).squeeze(0)  # (13, T, 768)
         layer_mean = hidden.mean(dim=0)  # (T, 768)
         return layer_mean.mean(dim=0)  # (768,)
 
