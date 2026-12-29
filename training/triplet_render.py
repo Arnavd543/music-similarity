@@ -149,6 +149,19 @@ class SongSource:
                 parts = name.strip("/").split("/")
                 if len(parts) > depth and parts[depth]:
                     self._members_by_song.setdefault(parts[depth], []).append(name)
+            # When using the default 16-song cache on a host with plenty of local disk
+            # (e.g. Colab Pro ~235 GB), cache the whole corpus so each song is read from
+            # Drive FUSE once instead of re-extracted on every random donor/negative lookup.
+            if self.cache_songs == 16 and len(self._members_by_song) > 16:
+                import shutil
+
+                free_gb = shutil.disk_usage(self._cache_dir).free / (1024**3)
+                if free_gb >= 120.0:
+                    self.cache_songs = max(250, len(self._members_by_song))
+                    log.info(
+                        "Auto-raised SongSource cache_songs to %d (%.0f GB free in %s)",
+                        self.cache_songs, free_gb, self._cache_dir,
+                    )
 
     def __enter__(self) -> "SongSource":
         return self
