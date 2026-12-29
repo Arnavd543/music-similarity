@@ -193,13 +193,19 @@ class SongSource:
             return self.corpus_path / song_id
         dest = self._cache_dir / self._prefix(song_id)
         if not dest.exists():
+            import shutil
+
+            # Evict oldest cached songs before extracting if local disk headroom drops below 20 GB
+            # (keeps auto-raised full-corpus caches from filling Colab's /tmp on large corpora).
+            min_free_bytes = 20 * 1024**3
+            while self._lru and shutil.disk_usage(self._cache_dir).free < min_free_bytes:
+                evict = self._lru.pop(0)
+                shutil.rmtree(self._cache_dir / self._prefix(evict), ignore_errors=True)
             members = self._members_by_song.get(song_id, [])
             self._zip.extractall(self._cache_dir, members=members)
             self._lru.append(song_id)
             while len(self._lru) > self.cache_songs:
                 evict = self._lru.pop(0)
-                import shutil
-
                 shutil.rmtree(self._cache_dir / self._prefix(evict), ignore_errors=True)
         elif song_id in self._lru:
             self._lru.remove(song_id)
