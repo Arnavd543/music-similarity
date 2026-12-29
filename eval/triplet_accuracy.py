@@ -30,7 +30,7 @@ def triplet_accuracy(
 
     Returns accuracy overall and broken out per factor and per difficulty tier.
     """
-    results = {"overall": [], "by_factor": {}, "by_difficulty": {}}
+    results = {"overall": [], "by_factor": {}, "by_difficulty": {}, "by_corpus": {}, "by_neg_mode": {}}
     correct_flags = []
 
     for t in triplets:
@@ -44,12 +44,22 @@ def triplet_accuracy(
 
         results["by_factor"].setdefault(t["factor"], []).append(correct)
         results["by_difficulty"].setdefault(t["difficulty"], []).append(correct)
+        if t.get("source_corpus"):
+            results["by_corpus"].setdefault(t["source_corpus"], []).append(correct)
+        if t.get("negative_mode"):
+            results["by_neg_mode"].setdefault(t["negative_mode"], []).append(correct)
 
     summary = {"overall": float(np.mean(correct_flags)) if correct_flags else float("nan")}
     for factor, flags in results["by_factor"].items():
         summary[f"factor:{factor}"] = float(np.mean(flags))
     for diff, flags in results["by_difficulty"].items():
         summary[f"difficulty:{diff}"] = float(np.mean(flags))
+    if len(results["by_corpus"]) > 1:
+        for corpus, flags in results["by_corpus"].items():
+            summary[f"corpus:{corpus}"] = float(np.mean(flags))
+    if len(results["by_neg_mode"]) > 1:
+        for mode, flags in results["by_neg_mode"].items():
+            summary[f"neg_mode:{mode}"] = float(np.mean(flags))
 
     return summary
 

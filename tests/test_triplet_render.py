@@ -197,3 +197,124 @@ def test_song_source_zip_lru_and_cleanup(tmp_path):
     ok, total = tr.render_pool(pool_path, zip_path, "musdb", out_dir, zip_root="train", cache_songs=2)
     assert (ok, total) == (1, 1)
     assert (out_dir / "rhythm_song_a_song_b_song_c_easy" / "negative.wav").exists()
+
+
+def test_cross_factor_hard_negative_renders_complementary_stems(tmp_path, monkeypatch):
+    # Tag each stem of anchor vs donor with a unique sine frequency so FFT proves
+    # positive = anchor_keep + donor_swap and negative = donor_keep + anchor_swap.
+    sr = 2000
+    t_ax = np.arange(int(35.0 * sr), dtype=np.float32) / sr
+    freqs = {
+        ("anchor_song", "drums"): 110.0,
+        ("anchor_song", "bass"): 170.0,
+        ("anchor_song", "vocals"): 260.0,
+        ("anchor_song", "other"): 350.0,
+        ("donor_song", "drums"): 460.0,
+        ("donor_song", "bass"): 570.0,
+        ("donor_song", "vocals"): 680.0,
+        ("donor_song", "other"): 790.0,
+    }
+    stems_by_song = {
+        song: {
+            stem: np.sin(2 * np.pi * freqs[(song, stem)] * t_ax).astype(np.float32)
+            for stem in ("drums", "bass", "vocals", "other")
+        }
+        for song in ("anchor_song", "donor_song")
+    }
+    monkeypatch.setitem(tr.LOADERS, "musdb", lambda song_dir, sr: stems_by_song[song_dir.name])
+    source = _make_source(tmp_path)
+
+    def tone_power(wav: np.ndarray, freq_hz: float) -> float:
+        spec = np.abs(np.fft.rfft(wav))
+        bins = np.fft.rfftfreq(len(wav), 1.0 / sr)
+        idx = int(np.argmin(np.abs(bins - freq_hz)))
+        return float(spec[idx])
+
+    for factor, keep, swap in (
+        ("rhythm", ("drums", "bass"), ("vocals", "other")),
+        ("melody", ("bass", "other"), ("drums", "vocals")),
+    ):
+        recipe = {
+            "triplet_id": f"{factor}_anchor_song_donor_song_xfac_hard",
+            "factor": factor,
+            "difficulty": "hard",
+            "anchor_track_id": "anchor_song",
+            "donor_track_id": "donor_song",
+            "positive_track_id": "anchor_song+keep__donor_song+swap",
+            "negative_track_id": "donor_song+keep__anchor_song+swap",
+            "negative_mode": "cross_factor",
+        }
+        out_dir = tmp_path / f"xfac_{factor}"
+        assert tr.render_triplet(recipe, source, "musdb", out_dir, sr=sr)
+        pos_wav, _ = sf.read(str(out_dir / recipe["triplet_id"] / "positive.wav"))
+        neg_wav, _ = sf.read(str(out_dir / recipe["triplet_id"] / "negative.wav"))
+
+        # Positive has anchor's keep + donor's swap (and NOT anchor's swap / donor's keep)
+        for s in keep:
+            assert tone_power(pos_wav, freqs[("anchor_song", s)]) > 50.0
+            assert tone_power(pos_wav, freqs[("donor_song", s)]) < 1.0
+            # Negative has donor's keep (and NOT anchor's keep)
+            assert tone_power(neg_wav, freqs[("donor_song", s)]) > 50.0
+            assert tone_power(neg_wav, freqs[("anchor_song", s)]) < 1.0
+        for s in swap:
+            assert tone_power(pos_wav, freqs[("donor_song", s)]) > 50.0
+            assert tone_power(pos_wav, freqs[("anchor_song", s)]) < 1.0
+            # Negative has anchor's swap (and NOT donor's swap)
+            assert tone_power(neg_wav, freqs[("anchor_song", s)]) > 50.0
+            assert tone_power(neg_wav, freqs[("donor_song", s)]) < 1.0
+
+
+def test_render_multi_corpus_pool(tmp_path):
+    import json
+
+    sr = 100
+    # Build tiny MUSDB dir (4 wavs/song) + tiny MoisesDB dir (instrument subfolders)
+    musdb_dir = tmp_path / "musdb"
+    for song in ("m0", "m1", "m2"):
+        sdir = musdb_dir / song
+        sdir.mkdir(parents=True)
+        for stem in ("drums", "bass", "vocals", "other"):
+            sf.write(str(sdir / f"{stem}.wav"), np.ones(sr * 32, dtype=np.float32) * 0.1, sr)
+
+    moises_dir = tmp_path / "moisesdb"
+    for song in ("u0", "u1", "u2"):
+        for folder in ("drums", "bass", "vocals", "guitar"):
+            fdir = moises_dir / song / folder
+            fdir.mkdir(parents=True)
+            sf.write(str(fdir / "track.wav"), np.ones(sr * 32, dtype=np.float32) * 0.1, sr)
+
+    pool_path = tmp_path / "multi_pool.jsonl"
+    pool_path.write_text(
+        "\n".join([
+            json.dumps({
+                "triplet_id": "musdb__rhythm_m0_m1_xfac_easy",
+                "factor": "rhythm",
+                "difficulty": "easy",
+                "anchor_track_id": "m0",
+                "donor_track_id": "m1",
+                "positive_track_id": "m0+drums_bass__m1+vocals_other",
+                "negative_track_id": "m1+drums_bass__m0+vocals_other",
+                "source_corpus": "musdb",
+                "negative_mode": "cross_factor",
+            }),
+            json.dumps({
+                "triplet_id": "moisesdb__timbre_u0_u2_medium",
+                "factor": "timbre",
+                "difficulty": "medium",
+                "anchor_track_id": "u0",
+                "positive_track_id": "u0+section2",
+                "negative_track_id": "u2",
+                "source_corpus": "moisesdb",
+                "negative_mode": "unrelated",
+            }),
+        ]) + "\n"
+    )
+    out_dir = tmp_path / "multi_out"
+    ok, total = tr.render_multi_corpus_pool(
+        pool_path,
+        {"musdb": (musdb_dir, ""), "moisesdb": (moises_dir, "")},
+        out_dir,
+    )
+    assert (ok, total) == (2, 2)
+    assert (out_dir / "musdb__rhythm_m0_m1_xfac_easy" / "negative.wav").exists()
+    assert (out_dir / "moisesdb__timbre_u0_u2_medium" / "negative.wav").exists()

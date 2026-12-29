@@ -39,7 +39,7 @@ import numpy as np
 import soundfile as sf
 
 from pipeline.config import STEM_NAMES
-from training.triplet_engine import TIER_STRENGTH
+from training.triplet_engine import TIER_STRENGTH, parse_corpus_spec
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -115,7 +115,11 @@ def load_stems_moisesdb(song_dir: Path, sr: int = 44100) -> dict[str, np.ndarray
     return stems
 
 
-LOADERS = {"musdb": load_stems_musdb, "moisesdb": load_stems_moisesdb}
+LOADERS = {
+    "musdb": load_stems_musdb,
+    "musdb18hq": load_stems_musdb,
+    "moisesdb": load_stems_moisesdb,
+}
 
 
 class SongSource:
@@ -245,9 +249,14 @@ def render_triplet(
     if (tdir / "negative.wav").exists():
         return True  # resumable
 
+    factor = t["factor"]
+    is_cross_factor_neg = (
+        t.get("negative_mode") == "cross_factor" and factor in ("rhythm", "melody")
+    )
+
     anchor_stems = load(source.song_dir(t["anchor_track_id"]), sr)
-    negative_stems = load(source.song_dir(t["negative_track_id"]), sr)
-    if "drums" not in anchor_stems or not negative_stems:
+    negative_stems = None if is_cross_factor_neg else load(source.song_dir(t["negative_track_id"]), sr)
+    if "drums" not in anchor_stems or (not is_cross_factor_neg and not negative_stems):
         log.warning("Skipping %s: missing required stems", t["triplet_id"])
         return False
 
@@ -256,7 +265,6 @@ def render_triplet(
     a_start, a_end = _segment_range(len(anchor_mix), sr, start)
     anchor = anchor_mix[a_start:a_end]
 
-    factor = t["factor"]
     if factor in ("rhythm", "melody"):
         if factor == "rhythm":
             donor_suffix, swap_stems, keep_stems = "+vocals_other", RHYTHM_SWAP_STEMS, ("drums", "bass")
@@ -274,6 +282,27 @@ def render_triplet(
         swapped_seg = _segment(_mix(swapped, gains={k: strength for k in swapped}), sr, start)
         n_pos = min(len(kept_seg), len(swapped_seg))
         positive = kept_seg[:n_pos] + swapped_seg[:n_pos]
+
+        if is_cross_factor_neg:
+            # Symmetric cross-factor hard negative: donor's target stems (gain 1.0)
+            # + anchor's non-target stems (gain=strength), so both positive and
+            # negative share literal audio/mastering from the anchor recording.
+            neg_kept = {k: v for k, v in donor_stems.items() if k in keep_stems}
+            neg_swapped = {k: v for k, v in anchor_stems.items() if k in swap_stems}
+            if not neg_kept or not neg_swapped:
+                log.warning("Skipping %s: missing cross-factor negative stems", t["triplet_id"])
+                return False
+            neg_kept_seg = _segment(_mix(neg_kept), sr, start)
+            neg_swapped_mix = _mix(neg_swapped, gains={k: strength for k in neg_swapped})
+            neg_swapped_seg = (
+                _segment(neg_swapped_mix, sr, start)
+                if len(neg_swapped_mix) < a_end
+                else neg_swapped_mix[a_start:a_end]
+            )
+            n_neg = min(len(neg_kept_seg), len(neg_swapped_seg))
+            negative = neg_kept_seg[:n_neg] + neg_swapped_seg[:n_neg]
+        else:
+            negative = _segment(_mix(negative_stems), sr, rng.uniform(0.2, 0.5))
     elif timbre_positive_mode == "sub_window":
         # nested sub-crop of the anchor's own window -- strength scales how
         # far the crop drifts from the anchor's start, still fully inside it
@@ -281,11 +310,11 @@ def render_triplet(
         max_offset = max(0, len(anchor) - sub_len)
         offset = min(int(strength * max_offset), max_offset)
         positive = anchor[offset : offset + sub_len]
+        negative = _segment(_mix(negative_stems), sr, rng.uniform(0.2, 0.5))
     else:  # timbre, cross_section (default): different section; gap grows with strength
         pos_start = (start + 0.15 + 0.3 * strength) % 0.85
         positive = _segment(anchor_mix, sr, pos_start)
-
-    negative = _segment(_mix(negative_stems), sr, rng.uniform(0.2, 0.5))
+        negative = _segment(_mix(negative_stems), sr, rng.uniform(0.2, 0.5))
 
     tdir.mkdir(parents=True, exist_ok=True)
     for name, audio in (("anchor", anchor), ("positive", positive), ("negative", negative)):
@@ -293,33 +322,72 @@ def render_triplet(
     return True
 
 
-def render_pool(
-    pool_path: Path, corpus_dir: Path, corpus: str, out_dir: Path, zip_root: str = "",
-    timbre_positive_mode: str = "cross_section", cache_songs: int = 16,
-) -> tuple[int, int]:
+def _render_group(
+    triplets: list[dict], corpus_dir: Path, corpus: str, out_dir: Path,
+    zip_root: str = "", timbre_positive_mode: str = "cross_section", cache_songs: int = 16,
+) -> int:
     from tqdm import tqdm
 
-    triplets = [json.loads(line) for line in pool_path.open() if line.strip()]
     # Group by anchor_track_id so consecutive triplets hit the local /tmp LRU cache
     # instead of re-fetching the same anchor over Google Drive FUSE. Deterministic
     # because render_triplet seeds its RNG from triplet_id independently.
-    triplets.sort(key=lambda t: t.get("anchor_track_id", ""))
+    ordered = sorted(triplets, key=lambda t: t.get("anchor_track_id", ""))
     ok = 0
     with SongSource(corpus_dir, zip_root=zip_root, cache_songs=cache_songs) as source:
-        for t in tqdm(triplets, desc="rendering", unit="triplet"):
+        for t in tqdm(ordered, desc=f"rendering ({corpus})", unit="triplet"):
             try:
                 ok += render_triplet(t, source, corpus, out_dir, timbre_positive_mode=timbre_positive_mode)
             except Exception:
                 log.exception("Failed rendering %s", t.get("triplet_id"))
+    return ok
+
+
+def render_pool(
+    pool_path: Path, corpus_dir: Path, corpus: str, out_dir: Path, zip_root: str = "",
+    timbre_positive_mode: str = "cross_section", cache_songs: int = 16,
+) -> tuple[int, int]:
+    triplets = [json.loads(line) for line in pool_path.open() if line.strip()]
+    ok = _render_group(
+        triplets, corpus_dir, corpus, out_dir,
+        zip_root=zip_root, timbre_positive_mode=timbre_positive_mode, cache_songs=cache_songs,
+    )
+    return ok, len(triplets)
+
+
+def render_multi_corpus_pool(
+    pool_path: Path,
+    corpus_specs: dict[str, tuple[Path, str]],
+    out_dir: Path,
+    timbre_positive_mode: str = "cross_section",
+    cache_songs: int = 16,
+) -> tuple[int, int]:
+    """Render a multi-corpus pool.jsonl, opening one SongSource per corpus."""
+    triplets = [json.loads(line) for line in pool_path.open() if line.strip()]
+    by_corpus: dict[str, list[dict]] = {}
+    for t in triplets:
+        c = t.get("source_corpus", "")
+        if c not in corpus_specs:
+            raise KeyError(f"Triplet {t.get('triplet_id')} references corpus {c!r} not in corpus_specs {list(corpus_specs)}")
+        by_corpus.setdefault(c, []).append(t)
+
+    ok = 0
+    for corpus, group in by_corpus.items():
+        corpus_dir, zip_root = corpus_specs[corpus]
+        ok += _render_group(
+            group, corpus_dir, corpus, out_dir,
+            zip_root=zip_root, timbre_positive_mode=timbre_positive_mode, cache_songs=cache_songs,
+        )
     return ok, len(triplets)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pool", type=Path, required=True)
-    parser.add_argument("--corpus-dir", type=Path, required=True,
-                        help="extracted corpus dir, or a .zip archive (read song-by-song)")
-    parser.add_argument("--corpus", choices=list(LOADERS), required=True)
+    parser.add_argument("--corpus-dir", type=Path,
+                        help="extracted corpus dir, or a .zip archive (single-corpus mode)")
+    parser.add_argument("--corpus", choices=list(LOADERS))
+    parser.add_argument("--corpus-spec", action="append", default=[],
+                        help="repeatable 'corpus:path[:zip_root]' for multi-corpus pools")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--zip-root", default="",
                         help="path inside the zip to the song dirs, e.g. 'train' (MUSDB18-HQ) or 'moisesdb/moisesdb_v0.1' (MoisesDB)")
@@ -332,10 +400,24 @@ def main() -> None:
                              "the song -- use a different --out, don't reuse a cross_section render dir")
     args = parser.parse_args()
 
-    ok, total = render_pool(
-        args.pool, args.corpus_dir, args.corpus, args.out, zip_root=args.zip_root,
-        timbre_positive_mode=args.timbre_positive_mode, cache_songs=args.cache_songs,
-    )
+    if args.corpus_spec:
+        specs: dict[str, tuple[Path, str]] = {}
+        for spec in args.corpus_spec:
+            name, path, zroot = parse_corpus_spec(spec)
+            if name not in LOADERS:
+                parser.error(f"Unknown corpus {name!r}; expected one of {list(LOADERS)}")
+            specs[name] = (path, zroot)
+        ok, total = render_multi_corpus_pool(
+            args.pool, specs, args.out,
+            timbre_positive_mode=args.timbre_positive_mode, cache_songs=args.cache_songs,
+        )
+    else:
+        if args.corpus_dir is None or args.corpus is None:
+            parser.error("either --corpus-spec or both --corpus-dir and --corpus are required")
+        ok, total = render_pool(
+            args.pool, args.corpus_dir, args.corpus, args.out, zip_root=args.zip_root,
+            timbre_positive_mode=args.timbre_positive_mode, cache_songs=args.cache_songs,
+        )
     log.info("Rendered %d/%d triplets to %s", ok, total, args.out)
 
 

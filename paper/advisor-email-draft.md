@@ -6,35 +6,40 @@ the selling.
 
 ---
 
-**Subject:** Undergrad seeking faculty sponsor for an IRB-exempt music-perception study (working system + benchmark plan)
+**Subject:** Undergrad seeking faculty advisor / IRB sponsor for controllable music-similarity research (ISMIR 2027)
 
 Dear Professor [NAME],
 
-I'm Arnav Dhaliwal, an undergraduate at Cornell [college/major, year]. I've
-built a controllable music-similarity search system — it separates songs into
-stems, learns disentangled embeddings for rhythm, melody, timbre, and vocals
-on top of a frozen music foundation model (MERT), and lets users weight those
-axes when searching. It's deployed and public: [DEMO URL], code + evaluation
-results: [GITHUB URL].
+I'm Arnav Dangre, an undergraduate at Cornell [college/major, year]. I've
+built a controllable multi-axis music-similarity search system — it separates
+songs into stems (Demucs), learns disentangled embeddings for rhythm, melody,
+timbre, and vocals on top of frozen MERT features plus a Whisper/GTE lyric
+axis, and lets users weight those axes (with online Bradley–Terry
+personalization) over Qdrant. It's deployed and public: [DEMO URL], code +
+evaluation results: https://github.com/Arnavd543/music-similarity.
 
-I'm now building the research component: a benchmark of factor-controlled
-music similarity triplets rendered from real multitrack stems (MoisesDB,
-MUSDB18-HQ), with human annotations as ground truth. Existing work in this
-space (e.g. MERIT, arXiv:2605.27346) evaluates on AI-generated triplets;
-human-validated triplets from real stems would be a useful contribution, and
-I'm targeting ISMIR 2027.
+I'm now finalizing the research component for ISMIR 2027 (London; abstract
+March 9, paper March 16). Recent work has moved quickly here: MERIT
+(arXiv:2605.27346) trains MERT aspect heads on AI-generated triplets, and
+MATCHA (arXiv:2609.00987) introduced 300 expert-annotated cover/plagiarism
+triplets showing only partial alignment between computational metrics and human
+perception. My paper complements both by building a graded, real-stem
+cross-factor hard-negative diagnostic benchmark (MUSDB18-HQ + MoisesDB, where
+positives and negatives both share literal anchor stems to remove the
+same-recording shortcut), comparing stem-pooled heads against MERIT and CLAP on
+both controlled swaps and zero-shot MATCHA human judgments, and analyzing stem
+entanglement trade-offs.
 
-The human study is minimal-risk: an anonymous online survey where adult
-volunteers listen to pairs of 30-second music clips and rate their similarity
-on sliders (melody / rhythm / timbre). No sensitive data, no deception, no
-minors — I believe it fits IRB exempt category 3 (benign behavioral
-intervention), but Cornell requires a faculty PI to submit the exemption
-request. Would you be willing to sponsor the protocol? I've drafted the
-protocol description (attached) so the overhead on your side should be
-small; I'd of course also welcome any advice on the study design itself.
+I'd also like to run a lightweight, minimal-risk online human study (25–40
+adult volunteers rating 30-second music clip pairs / slider relevance; no
+sensitive data, no deception, no minors — IRB exempt category 3). Since Cornell
+requires a faculty PI to submit the exemption request, would you be willing to
+advise on the study design and sponsor the protocol? I've drafted the protocol
+description (attached) to keep overhead minimal.
 
-Happy to come by office hours or send more detail.
+Happy to stop by office hours or send more detail.
 
 Thank you,
-Arnav Dhaliwal
-[NetID, program, year]
+Arnav Dangre
+aad256@cornell.edu
+[program, year]

@@ -41,6 +41,32 @@ def test_triplet_accuracy_failure_case():
     assert summary["overall"] == 0.0
 
 
+def test_triplet_accuracy_breaks_out_corpus_and_negative_mode_when_multiple():
+    embeddings = {
+        "a": np.array([1.0, 0.0]),
+        "p": np.array([0.9, 0.1]),
+        "n": np.array([-1.0, 0.0]),
+    }
+    triplets = [
+        {
+            "anchor_track_id": "a", "positive_track_id": "p", "negative_track_id": "n",
+            "factor": "rhythm", "difficulty": "easy",
+            "source_corpus": "musdb", "negative_mode": "cross_factor",
+        },
+        {
+            "anchor_track_id": "a", "positive_track_id": "n", "negative_track_id": "p",
+            "factor": "timbre", "difficulty": "hard",
+            "source_corpus": "moisesdb", "negative_mode": "unrelated",
+        },
+    ]
+    summary = triplet_accuracy(triplets, embeddings)
+    assert summary["overall"] == 0.5
+    assert summary["corpus:musdb"] == 1.0
+    assert summary["corpus:moisesdb"] == 0.0
+    assert summary["neg_mode:cross_factor"] == 1.0
+    assert summary["neg_mode:unrelated"] == 0.0
+
+
 def test_precision_at_k_perfect_overlap():
     embeddings = {str(i): np.array([1.0, 0.0]) + np.random.default_rng(i).normal(0, 0.001, 2) for i in range(10)}
     tag_index = {str(i): {"genre---rock"} for i in range(10)}
