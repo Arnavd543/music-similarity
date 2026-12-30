@@ -135,6 +135,7 @@ class SongSource:
         self._zip = None
         self._cache_dir: Path | None = None
         self._lru: list[str] = []
+        self._stem_cache: dict[str, dict[str, np.ndarray]] = {}  # decoded stems, newest last
         self._members_by_song: dict[str, list[str]] = {}
         if corpus_path.suffix.lower() == ".zip":
             import zipfile
@@ -179,6 +180,19 @@ class SongSource:
             shutil.rmtree(self._cache_dir, ignore_errors=True)
             self._cache_dir = None
         self._lru.clear()
+
+    def load_stems(self, loader, song_dir: Path, sr: int, max_items: int = 6) -> dict[str, np.ndarray]:
+        """loader(song_dir, sr), memoized per song: MoisesDB songs have 10-25 instrument WAVs and
+        the same song is re-read for many triplets, so decoding once cuts render time sharply."""
+        key = f"{song_dir}|{sr}"
+        if key in self._stem_cache:
+            self._stem_cache[key] = self._stem_cache.pop(key)  # mark most recent
+            return self._stem_cache[key]
+        stems = loader(song_dir, sr)
+        self._stem_cache[key] = stems
+        while len(self._stem_cache) > max_items:
+            self._stem_cache.pop(next(iter(self._stem_cache)))
+        return stems
 
     def _prefix(self, song_id: str) -> str:
         return f"{self.zip_root}/{song_id}/" if self.zip_root else f"{song_id}/"
@@ -273,8 +287,11 @@ def render_triplet(
         t.get("negative_mode") == "cross_factor" and factor in ("rhythm", "melody")
     )
 
-    anchor_stems = load(source.song_dir(t["anchor_track_id"]), sr)
-    negative_stems = None if is_cross_factor_neg else load(source.song_dir(t["negative_track_id"]), sr)
+    anchor_stems = source.load_stems(load, source.song_dir(t["anchor_track_id"]), sr)
+    negative_stems = (
+        None if is_cross_factor_neg
+        else source.load_stems(load, source.song_dir(t["negative_track_id"]), sr)
+    )
     if "drums" not in anchor_stems or (not is_cross_factor_neg and not negative_stems):
         log.warning("Skipping %s: missing required stems", t["triplet_id"])
         return False
@@ -290,7 +307,7 @@ def render_triplet(
         else:
             donor_suffix, swap_stems, keep_stems = "+drums_vocals", MELODY_SWAP_STEMS, ("bass", "other")
         donor_id = t.get("donor_track_id") or t["positive_track_id"].split("__")[-1].removesuffix(donor_suffix)
-        donor_stems = load(source.song_dir(donor_id), sr)
+        donor_stems = source.load_stems(load, source.song_dir(donor_id), sr)
         swapped = {k: v for k, v in donor_stems.items() if k in swap_stems}
         kept = {k: v for k, v in anchor_stems.items() if k in keep_stems}
         if not kept or not swapped:
