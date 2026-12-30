@@ -93,7 +93,12 @@ def _load_manifest_summary(fname: str) -> dict[str, float] | None:
     rows, remapped = _manifest_to_rows(p)
     if not remapped:
         return None
-    embs = {r["track_id"]: np.asarray(r["embedding"]) for r in rows}
+    # score every model on the same triplets (the stem-routed manifests skip 9 that lack stems)
+    _, ref = _manifest_to_rows(DRIVE_TRIPLETS / "embed_manifest_raw.jsonl")
+    ref_ids = {t["triplet_id"] for t in ref}
+    remapped = [t for t in remapped if t["triplet_id"] in ref_ids]
+    keep = {t[f"{r}_track_id"] for t in remapped for r in ("anchor", "positive", "negative")}
+    embs = {r["track_id"]: np.asarray(r["embedding"]) for r in rows if r["track_id"] in keep}
     return triplet_accuracy(remapped, embs)
 
 
