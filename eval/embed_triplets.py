@@ -223,9 +223,11 @@ class ClapEmbedder:
             x = np.interp(
                 np.linspace(0, len(x) - 1, n_out), np.arange(len(x)), x
             ).astype(np.float32)
-        inputs = self.processor(
-            audios=x, sampling_rate=self.sample_rate, return_tensors="pt"
-        ).to(self.device)
+        try:
+            inputs = self.processor(audio=x, sampling_rate=self.sample_rate, return_tensors="pt")
+        except (TypeError, ValueError):  # older transformers used `audios=`
+            inputs = self.processor(audios=x, sampling_rate=self.sample_rate, return_tensors="pt")
+        inputs = inputs.to(self.device)
         feats = self.model.get_audio_features(**inputs)
         if not isinstance(feats, torch.Tensor):
             feats = getattr(feats, "pooler_output", getattr(feats, "audio_embeds", feats[0]))
