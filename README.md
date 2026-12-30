@@ -50,9 +50,32 @@ pairs — the collapse check; >0.9 would mean the aspects merged):**
 | vocal | 0.08 | 0.18 | 0.32 | 1.00 |
 
 The aspects are well separated; melody–timbre (0.66) is the closest pair,
-consistent with timbre pooling all stems including the melody carriers —
-reducing it (e.g. excluding pitched stems from the timbre pool) is an open
-ablation.
+consistent with timbre pooling all stems including the melody carriers.
+
+### Multi-Corpus Real-Stem Benchmark & Ablations (v2 — Dec 2026)
+
+Evaluated on **1,485 real-stem triplets** (`441` MUSDB18-HQ + `1,044` MoisesDB;
+reproducible recipes released in `paper/benchmark/pool_both_cross_factor_cross_section.jsonl`)
+using **symmetric cross-factor hard negatives** for rhythm/melody (both positive
+and negative share stems with the anchor recording) and cross-section positives
+for timbre:
+
+| Model | Overall | Rhythm (`xfac`) | Melody (`xfac`) | Timbre (`xsec`) | MUSDB / MoisesDB |
+|---|---:|---:|---:|---:|---:|
+| Stem-Routed MERT (Raw, no head) | 0.9630 | 0.9980 | 0.9980 | 0.8936 | 0.9498 / 0.9685 |
+| Stem-Routed + InfoNCE Heads | 0.9953 | 0.9959 | **1.0000** | 0.9900 | 0.9932 / 0.9962 |
+| Stem-Routed + Circle Loss Heads | **0.9966** | **0.9980** | 0.9980 | **0.9940** | **0.9954 / 0.9971** |
+
+- **Disentanglement ablations (4,869 Jamendo tracks, 2,000 random pairs):**
+  Naive stem exclusion (`timbre_head_no_pitched.pt`, drums+vocals only) cuts
+  melody–timbre correlation (`0.678 → 0.139`) but **relocates** coupling to
+  rhythm–timbre (`0.267 → 0.620`) and timbre–vocal (`0.309 → 0.407`). By
+  contrast, **Circle Loss** reduces melody–timbre coupling (`0.678 → 0.567`)
+  without relocating it to rhythm (`0.259`), while InfoNCE retains slightly
+  higher global Jamendo tag-proxy Precision@10 (`0.340/0.332/0.361/0.313` vs.
+  `0.334/0.325/0.343/0.316`).
+- **Paper draft & figures:** See `paper/main.tex`, `paper/references.bib`, and
+  `paper/figures/`.
 
 ## Repo layout
 

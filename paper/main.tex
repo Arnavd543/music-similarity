@@ -1,0 +1,176 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{times}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{Stem-Routed Multi-Aspect Music Similarity: Real-Stem Cross-Factor Triplet Benchmarking, Loss Ablations, and Controllable Retrieval}}
+
+\author{
+  Arnav Dangre \\
+  Cornell University \\
+  \texttt{aad256@cornell.edu} \\
+  \small\url{https://github.com/Arnavd543/music-similarity}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Conventional music similarity systems collapse rhythm, harmony, timbre, vocals, and lyrics into a single global embedding, preventing listeners from searching along specific musical dimensions. Recent multi-aspect approaches rely on synthetic text-to-music triplets or whole-mix encoders whose representations remain entangled across factors. We present an end-to-end, five-axis controllable music retrieval system and a multi-corpus real-stem evaluation benchmark built from \textsc{MUSDB18-HQ} and \textsc{MoisesDB}. Our architecture routes \textsc{HTDemucs}-separated stems through a frozen \textsc{MERT-v1-95M} backbone into lightweight, aspect-specific projection heads (\texttt{rhythm}, \texttt{melody}, \texttt{timbre}, \texttt{vocal}) paired with a \textsc{Whisper}+\textsc{GTE} lyrical axis, indexed in \textsc{Qdrant} with online Bradley--Terry preference learning. To eliminate the same-recording shortcut present in naive triplet benchmarks, we introduce \emph{symmetric cross-factor hard negatives}, where both positive and negative candidates share literal audio stems with the anchor recording. Across $n=1{,}485$ real-stem triplets, explicit stem routing achieves $99.80\%$ accuracy on cross-factor rhythm and melody discrimination, while trained projection heads provide a $+10.04$ percentage-point lift on cross-section timbre ($89.36\% \rightarrow 99.40\%$). Comparing training objectives on $4{,}869$ \textsc{MTG-Jamendo} tracks reveals a clear accuracy--disentanglement trade-off: Circle Loss reduces melody--timbre correlation by $11.0$ points ($0.678 \rightarrow 0.567$) without the coupling relocation caused by naive stem exclusion, while InfoNCE yields slightly higher global tag-proxy Precision@10. We release the reproducible benchmark recipes, evaluation harness, and deployed system code.
+\end{abstract}
+
+\section{Introduction}
+Music similarity is inherently multi-dimensional: two tracks may share a driving drum groove while differing completely in melody, instrumentation, or lyrical theme. Despite strong progress in general-purpose music foundation models such as MERT~\cite{li2023mert} and CLAP~\cite{wu2023clap}, single-vector retrieval conflates all musical attributes into one cosine space.
+
+Recent multi-aspect similarity frameworks such as MERIT~\cite{merit2026} and MATCHA~\cite{matcha2026} address controllable retrieval by learning separate aspect subspaces, but two practical and methodological gaps remain:
+\begin{enumerate}
+  \item \textbf{Evaluation artifacts in triplet benchmarks.} When positives are constructed by modifying an anchor track while negatives are sampled from an unrelated song, any encoder can achieve near-ceiling accuracy simply by detecting shared recording acoustics (mastering, room tone, EQ) rather than the target musical factor.
+  \item \textbf{Deployment and disentanglement trade-offs.} Prior work rarely evaluates whether learned aspect heads avoid representation collapse on a real catalog, how naive stem-filtering ablations behave, or how loss design (InfoNCE vs.\ Circle Loss) trades off controlled triplet separation against real-world multi-tag retrieval.
+\end{enumerate}
+
+We address both gaps with three contributions:
+\begin{itemize}
+  \item \textbf{A five-axis stem-routed retrieval system} combining \textsc{HTDemucs}~\cite{rouard2023hybrid}, frozen \textsc{MERT-v1-95M}~\cite{li2023mert}, lightweight 2-layer aspect heads, and an RMS-gated \textsc{Whisper}+\textsc{GTE} lyric axis, deployed live over $4{,}869$ \textsc{MTG-Jamendo} tracks with user-adaptive Bradley--Terry~\cite{bradley1952rank} axis weighting.
+  \item \textbf{A multi-corpus real-stem triplet benchmark} ($1{,}500$ recipes; $1{,}485$ valid rendered triplets across \textsc{MUSDB18-HQ}~\cite{rafii2019musdb18hq} and \textsc{MoisesDB}~\cite{pereira2023moisesdb}) using \emph{symmetric cross-factor hard negatives} that neutralize the same-recording shortcut.
+  \item \textbf{Controlled loss and stem-routing ablations} demonstrating that: (i)~naive stem exclusion relocates rather than eliminates inter-aspect coupling, (ii)~Circle Loss~\cite{sun2020circle} improves both controlled triplet accuracy ($99.66\%$) and melody--timbre disentanglement ($r=0.567$ vs.\ $0.678$ for InfoNCE~\cite{oord2018representation}), and (iii)~InfoNCE retains slightly higher global tag-proxy Precision@10 on \textsc{MTG-Jamendo}.
+\end{itemize}
+
+\section{System Architecture}
+\label{sec:arch}
+
+\subsection{Stem-Routed Feature Extraction}
+Given a 30-second audio excerpt, we separate four canonical stems---drums, bass, vocals, and other---using \textsc{HTDemucs}~\cite{rouard2023hybrid}. Silent stems (e.g., vocals in instrumental tracks) are gated by RMS energy so silence does not pollute the vocal index. Each non-silent stem is encoded by frozen \textsc{MERT-v1-95M}~\cite{li2023mert}, averaging across all 13 transformer layers and across time to yield a $768$-dimensional stem vector.
+
+Each acoustic aspect pools a musically motivated subset of stems before projection:
+\begin{itemize}
+  \item \texttt{rhythm}: \texttt{\{drums\}}
+  \item \texttt{melody}: \texttt{\{bass, other\}}
+  \item \texttt{timbre}: \texttt{\{drums, bass, vocals, other\}}
+  \item \texttt{vocal}: \texttt{\{vocals\}}
+\end{itemize}
+Each pooled $768$-d vector passes through a dedicated 2-layer MLP (\texttt{AspectHead}: $768 \rightarrow 256 \rightarrow 128$, LayerNorm, GELU, $L_2$-normalized output). A fifth \texttt{lyric} axis transcribes RMS-gated vocal stems via \texttt{faster-whisper} and embeds transcripts into $768$-d space using \texttt{thenlper/gte-base}.
+
+\subsection{Self-Supervised Pair Construction \& Losses}
+We train each \texttt{AspectHead} on disjoint 30-second crops extracted from real \textsc{MTG-Jamendo}~\cite{bogdanov2019mtg} tracks without manual labels:
+\begin{itemize}
+  \item \textbf{Cross-section positives} (\texttt{rhythm}, \texttt{timbre}, \texttt{vocal}): two non-overlapping 30s segments from the same song encourage invariance to local phrasing while preserving groove, instrumentation, and vocal identity.
+  \item \textbf{Tempo-warp positives} (\texttt{melody}): mild time-stretching preserves melodic/harmonic contour while varying tempo, since distinct song sections often carry different melodies.
+\end{itemize}
+We compare two metric-learning objectives on identical pair sets (15 epochs, AdamW):
+\begin{enumerate}
+  \item \textbf{InfoNCE}~\cite{oord2018representation} with in-batch negatives ($\tau = 0.07$).
+  \item \textbf{Circle Loss}~\cite{sun2020circle} ($m=0.25, \gamma=32$) with detached self-paced weighting factors $\alpha_p = [O_p - s_p]_+$ and $\alpha_n = [s_n - O_n]_+$ so hard pairs receive steeper gradients without instability.
+\end{enumerate}
+
+\subsection{Serving and Personalization}
+All five named vectors per track are stored in \textsc{Qdrant} ($4{,}869$ tracks indexed; $28\text{--}43\text{ ms}$ embedded latency, $\sim 100\text{--}300\text{ ms}$ cloud). At query time, a user adjusts continuous axis weights $w \in \Delta^4$, which fuse per-axis cosine scores via prefetch-and-rerank. Users can also upload arbitrary audio (processed asynchronously on a Modal T4 worker) and submit pairwise preference judgments, from which per-user weights are fit via symmetrized Bradley--Terry logistic regression~\cite{bradley1952rank}.
+
+\section{Real-Stem Cross-Factor Triplet Benchmark}
+\label{sec:benchmark}
+
+To evaluate factor isolation on real studio recordings rather than synthetic generations, we construct triplets directly from multitrack stems in \textsc{MUSDB18-HQ} (100 training songs)~\cite{rafii2019musdb18hq} and \textsc{MoisesDB} (240 songs, instrument folders mapped into the 4 canonical stems)~\cite{pereira2023moisesdb}.
+
+\subsection{Symmetric Cross-Factor Hard Negatives}
+In a naive triplet $(A, P, N)$ where $P$ shares stems with anchor $A$ and $N$ is an unrelated song, any global encoder can exploit same-recording cues. For \texttt{rhythm} and \texttt{melody}, we construct \emph{symmetric cross-factor hard negatives} from an anchor song $A$ and a distinct donor song $D$:
+\begin{align}
+  A &= S_{\text{keep}}(A) + S_{\text{swap}}(A), \\
+  P &= S_{\text{keep}}(A) + g_d \cdot S_{\text{swap}}(D), \\
+  N &= S_{\text{keep}}(D) + g_d \cdot S_{\text{swap}}(A),
+\end{align}
+where $S_{\text{keep}}$ is \{\texttt{drums}, \texttt{bass}\} for \texttt{rhythm} (preserving kick--bass groove lock) and \{\texttt{bass}, \texttt{other}\} for \texttt{melody}, $S_{\text{swap}}$ is the complementary stem set, and $g_d \in \{0.35, 0.65, 1.0\}$ controls difficulty across \texttt{easy}, \texttt{medium}, and \texttt{hard} tiers. Crucially, \emph{both} $P$ and $N$ contain literal audio from recording $A$ and recording $D$; only the target factor aligns $P$ with $A$. For \texttt{timbre}, $P$ is a disjoint 30s section of $A$ (section gap scaled by tier) and $N$ is an unrelated song.
+
+Our released pool (\texttt{paper/benchmark/pool\_both\_cross\_factor\_cross\_section.jsonl}) contains $1{,}500$ deterministic recipes ($500$/factor, proportional to corpus size: $441$ \textsc{MUSDB18-HQ}, $1{,}059$ \textsc{MoisesDB}), of which $1{,}485$ render and embed cleanly (15 skipped due to drumless/missing stems in source songs).
+
+\section{Experiments and Results}
+\label{sec:results}
+
+\subsection{Controlled Multi-Corpus Triplet Evaluation}
+Table~\ref{tab:triplets} and Figure~\ref{fig:benchmark} report triplet accuracy ($\mathbb{I}[\cos(e_A, e_P) > \cos(e_A, e_N)]$) across all $1{,}485$ valid triplets.
+
+\begin{table*}[t]
+  \centering
+  \caption{Multi-corpus real-stem triplet accuracy ($n=1{,}485$: $441$ \textsc{MUSDB18-HQ} + $1{,}044$ \textsc{MoisesDB}). Rhythm and melody use symmetric cross-factor hard negatives (\texttt{xfac}); timbre uses cross-section positives (\texttt{xsec}). Whole-mix baselines run without \textsc{HTDemucs} stem routing.}
+  \label{tab:triplets}
+  \small
+  \begin{tabular}{lccccccc}
+    \toprule
+    \textbf{Model} & \textbf{Overall} & \textbf{Rhythm} & \textbf{Melody} & \textbf{Timbre} & \textbf{Easy/Med/Hard} & \textbf{MUSDB} & \textbf{MoisesDB} \\
+    \midrule
+    Whole-Mix CLAP (no Demucs) & \emph{running} & \emph{running} & \emph{running} & \emph{running} & \emph{running} & \emph{running} & \emph{running} \\
+    Whole-Mix MERT (no Demucs) & \emph{running} & \emph{running} & \emph{running} & \emph{running} & \emph{running} & \emph{running} & \emph{running} \\
+    \midrule
+    Stem-Routed MERT (Raw, no head) & 0.9630 & 0.9980 & 0.9980 & 0.8936 & 0.977 / 0.957 / 0.954 & 0.9498 & 0.9685 \\
+    Stem-Routed + InfoNCE Heads & 0.9953 & 0.9959 & \textbf{1.0000} & 0.9900 & 0.994 / 0.994 / \textbf{0.998} & 0.9932 & 0.9962 \\
+    Stem-Routed + Circle Loss Heads & \textbf{0.9966} & \textbf{0.9980} & 0.9980 & \textbf{0.9940} & \textbf{0.998} / \textbf{0.996} / 0.996 & \textbf{0.9954} & \textbf{0.9971} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_benchmark.pdf}
+  \caption{Triplet accuracy across factors and corpora ($n=1{,}485$). Trained heads add $+9.64$ pts (InfoNCE) and $+10.04$ pts (Circle Loss) on cross-section timbre over raw stem-routed MERT.}
+  \label{fig:benchmark}
+\end{figure}
+
+Two findings stand out:
+\begin{enumerate}
+  \item \textbf{Learned projection heads drive large timbre gains.} Raw stem-routed MERT scores $89.36\%$ on cross-section timbre (with monotonic difficulty degradation: easy $97.7\% >$ medium $95.7\% >$ hard $95.4\%$). InfoNCE heads lift timbre to $99.00\%$ ($+9.64$ pts) and Circle Loss heads reach $99.40\%$ ($+10.04$ pts), achieving the highest overall accuracy ($99.66\%$).
+  \item \textbf{Architectural stem routing isolates cross-factor negatives.} Even before head projection, routing \textsc{HTDemucs} stems yields $99.80\%$ on cross-factor rhythm and melody triplets because stem separation strips out the complementary donor/anchor stems before MERT encoding.
+\end{enumerate}
+
+\subsection{Disentanglement and Naive Stem-Exclusion Ablation}
+To verify that aspect spaces do not collapse on real catalog tracks, we compute pairwise Pearson correlations between aspect cosine similarities across $2{,}000$ random track pairs from our $4{,}869$-track \textsc{MTG-Jamendo} index (Figure~\ref{fig:disentanglement}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_disentanglement.pdf}
+  \caption{Inter-aspect cosine similarity correlations across $4{,}869$ \textsc{MTG-Jamendo} tracks. Left: InfoNCE shows no collapse (max $r=0.68$ for melody--timbre). Center: Naive stem exclusion (removing pitched stems from timbre) drops melody--timbre ($0.68 \rightarrow 0.14$) but relocates coupling to rhythm--timbre ($0.27 \rightarrow 0.62$) and timbre--vocal ($0.31 \rightarrow 0.41$). Right: Circle Loss reduces melody--timbre coupling ($0.68 \rightarrow 0.57$) without relocating it to rhythm.}
+  \label{fig:disentanglement}
+\end{figure*}
+
+Under InfoNCE, all off-diagonal correlations remain well below collapse ($0.070\text{--}0.678$), with melody--timbre highest ($0.678$) because timbre pools all four stems including \texttt{bass} and \texttt{other}. When we ablate timbre by excluding pitched stems (\texttt{drums}+\texttt{vocals} only), melody--timbre drops sharply ($0.678 \rightarrow 0.139$), \emph{but} timbre--rhythm jumps from $0.267 \rightarrow 0.620$ and timbre--vocal rises from $0.309 \rightarrow 0.407$. Thus, naive stem exclusion \emph{relocates} rather than eliminates entanglement.
+
+By contrast, switching the training objective to \textbf{Circle Loss} (keeping all four stems in timbre) reduces melody--timbre correlation by $11.0$ points ($0.678 \rightarrow 0.567$) while keeping timbre--rhythm flat ($0.259$ vs.\ $0.267$) and lowering melody--vocal ($0.122 \rightarrow 0.087$) and rhythm--vocal ($0.100 \rightarrow 0.077$).
+
+\subsection{Real-Catalog Retrieval: InfoNCE vs.\ Circle Loss}
+Table~\ref{tab:jamendo} compares InfoNCE and Circle Loss on \textsc{MTG-Jamendo} tag-proxy Precision@10 (chance floor $0.186$). Interestingly, InfoNCE outperforms Circle Loss on 3 of 4 axes ($+0.66$ to $+1.82$ pts P@10), whereas Circle Loss leads on controlled triplet separation and inter-aspect disentanglement. Because global song-level tags co-occur across musical facets, InfoNCE's softer temperature-scaled negatives preserve broader multi-tag neighborhoods, whereas Circle Loss's steeper margin weighting enforces tighter per-axis selectivity.
+
+\begin{table}[t]
+  \centering
+  \caption{\textsc{MTG-Jamendo} tag-proxy Precision@10 ($4{,}869$ tracks, chance floor $0.186$) and melody--timbre correlation ($r_{\text{mel,tim}}$).}
+  \label{tab:jamendo}
+  \small
+  \begin{tabular}{lccccc}
+    \toprule
+    \textbf{Objective} & \textbf{Rhy.} & \textbf{Mel.} & \textbf{Tim.} & \textbf{Voc.} & $r_{\text{mel,tim}} \downarrow$ \\
+    \midrule
+    InfoNCE & \textbf{0.3401} & \textbf{0.3317} & \textbf{0.3612} & 0.3130 & 0.6775 \\
+    Circle Loss & 0.3335 & 0.3247 & 0.3430 & \textbf{0.3156} & \textbf{0.5670} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Limitations and Future Work}
+Three limitations remain: (1)~our catalog uses Creative Commons \textsc{MTG-Jamendo} audio (many instrumentals, no commercial mainstream recordings), though user uploads support arbitrary audio; (2)~our current benchmark evaluates machine baselines on real stems without yet collecting a multi-rater human listening gold set (IRB protocol and Krippendorff's $\alpha$ filtering code are prepared for follow-up work); and (3)~evaluating a larger set of whole-mix baselines across additional open music encoders will further calibrate cross-factor difficulty.
+
+\section{Conclusion}
+We presented a deployed five-axis controllable music similarity system and a $1{,}485$-triplet real-stem cross-factor benchmark spanning \textsc{MUSDB18-HQ} and \textsc{MoisesDB}. Explicit \textsc{HTDemucs} stem routing achieves $99.80\%$ isolation on symmetric cross-factor hard negatives, trained projection heads deliver $+10.04$ pts on cross-section timbre, and Circle Loss reduces melody--timbre coupling by $11.0$ points without the relocation artifact of naive stem exclusion.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
