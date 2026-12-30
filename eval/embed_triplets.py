@@ -33,6 +33,7 @@ import logging
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import torch
 from tqdm import tqdm
@@ -200,6 +201,99 @@ def embed_pool(
     return emb_rows, remapped
 
 
+class ClapEmbedder:
+    """Whole-mix audio encoder using LAION CLAP (music checkpoint) for paper baselines."""
+
+    def __init__(self, model_name: str = "laion/larger_clap_music", device: str | None = None):
+        from transformers import ClapModel, ClapProcessor
+
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.processor = ClapProcessor.from_pretrained(model_name)
+        self.model = ClapModel.from_pretrained(model_name).to(self.device)
+        self.model.eval()
+        self.sample_rate = int(getattr(self.processor.feature_extractor, "sampling_rate", 48000))
+
+    @torch.no_grad()
+    def embed(self, wav: torch.Tensor, sr: int) -> np.ndarray:
+        if wav.dim() > 1:
+            wav = wav.mean(dim=0)
+        x = wav.detach().cpu().numpy().astype(np.float32)
+        if sr != self.sample_rate:
+            n_out = int(round(len(x) * self.sample_rate / sr))
+            x = np.interp(
+                np.linspace(0, len(x) - 1, n_out), np.arange(len(x)), x
+            ).astype(np.float32)
+        inputs = self.processor(
+            audios=x, sampling_rate=self.sample_rate, return_tensors="pt"
+        ).to(self.device)
+        feats = self.model.get_audio_features(**inputs)
+        if not isinstance(feats, torch.Tensor):
+            feats = getattr(feats, "pooler_output", getattr(feats, "audio_embeds", feats[0]))
+        feats = torch.nn.functional.normalize(feats, dim=-1)
+        return feats.squeeze(0).cpu().numpy()
+
+
+def embed_pool_whole_mix(
+    triplets: list[dict],
+    audio_dir: Path,
+    embedder,
+    manifest_path: Path | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Embed rendered triplet WAVs directly as whole mixes (no Demucs stem routing).
+
+    Works with any embedder exposing `.embed(wav_tensor, sr) -> 1D array`
+    (e.g., MertEmbedder or ClapEmbedder). Used to verify that cross-factor hard
+    negatives challenge whole-mix encoders while stem routing isolates factors.
+    """
+    import soundfile as sf
+
+    done_ids: set[str] = set()
+    emb_rows: list[dict] = []
+    remapped: list[dict] = []
+    if manifest_path and manifest_path.exists():
+        emb_rows, remapped = _manifest_to_rows(manifest_path)
+        done_ids = {r["triplet_id"] for r in remapped}
+        if done_ids:
+            log.info("Resuming whole-mix: %d/%d triplets already in manifest", len(done_ids), len(triplets))
+
+    pending = [t for t in triplets if t["triplet_id"] not in done_ids]
+    for t in tqdm(pending, desc="embedding (whole-mix)", unit="triplet"):
+        tdir = audio_dir / t["triplet_id"]
+        ids = {}
+        role_embeddings = {}
+        ok = True
+        for role in ROLES:
+            wav_path = tdir / f"{role}.wav"
+            if not wav_path.exists():
+                log.warning("Missing %s, skipping triplet %s", wav_path, t["triplet_id"])
+                ok = False
+                break
+            data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+            mono = torch.from_numpy(data.mean(axis=1))
+            emb = embedder.embed(mono, sr)
+            role_embeddings[role] = emb.tolist() if hasattr(emb, "tolist") else list(emb)
+            ids[role] = f"{t['triplet_id']}::{role}"
+        if not ok:
+            continue
+
+        nt = dict(t)
+        nt["anchor_track_id"] = ids["anchor"]
+        nt["positive_track_id"] = ids["positive"]
+        nt["negative_track_id"] = ids["negative"]
+        for role in ROLES:
+            emb_rows.append({"track_id": ids[role], "embedding": role_embeddings[role]})
+        remapped.append(nt)
+
+        if manifest_path:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            with manifest_path.open("a") as f:
+                out = dict(nt)
+                out["embeddings"] = role_embeddings
+                f.write(json.dumps(out) + "\n")
+
+    return emb_rows, remapped
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pool", type=Path, required=True)
@@ -213,26 +307,38 @@ def main() -> None:
         help="skip the trained heads -- score raw pooled MERT embeddings instead "
              "(diagnostic: see pool_raw's docstring)",
     )
+    parser.add_argument(
+        "--whole-mix", choices=("mert", "clap"), default=None,
+        help="skip Demucs stem separation and embed whole-mix WAVs directly with MERT or CLAP",
+    )
     args = parser.parse_args()
-
-    from demucs.pretrained import get_model
 
     from pipeline.config import MODEL
     from pipeline.mert_embed import MertEmbedder
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    log.info("Loading Demucs + MERT on %s", device)
-    demucs_model = get_model(args.demucs_model)
-    demucs_model.to(device)
-    demucs_model.eval()
-    embedder = MertEmbedder(MODEL.mert_model, device=device)
-
     triplets = [json.loads(line) for line in args.pool.open() if line.strip()]
-    heads = None if args.raw_baseline else load_heads(args.checkpoints_dir, {t["factor"] for t in triplets})
 
-    manifest_name = "embed_manifest_raw.jsonl" if args.raw_baseline else "embed_manifest.jsonl"
-    manifest_path = args.out_embeddings.parent / manifest_name
-    emb_rows, remapped = embed_pool(triplets, args.audio_dir, heads, demucs_model, embedder, device, manifest_path)
+    if args.whole_mix:
+        embedder = (
+            MertEmbedder(MODEL.mert_model, device=device)
+            if args.whole_mix == "mert"
+            else ClapEmbedder(device=device)
+        )
+        manifest_path = args.out_embeddings.parent / f"embed_manifest_whole_mix_{args.whole_mix}.jsonl"
+        emb_rows, remapped = embed_pool_whole_mix(triplets, args.audio_dir, embedder, manifest_path)
+    else:
+        from demucs.pretrained import get_model
+
+        log.info("Loading Demucs + MERT on %s", device)
+        demucs_model = get_model(args.demucs_model)
+        demucs_model.to(device)
+        demucs_model.eval()
+        embedder = MertEmbedder(MODEL.mert_model, device=device)
+        heads = None if args.raw_baseline else load_heads(args.checkpoints_dir, {t["factor"] for t in triplets})
+        manifest_name = "embed_manifest_raw.jsonl" if args.raw_baseline else "embed_manifest.jsonl"
+        manifest_path = args.out_embeddings.parent / manifest_name
+        emb_rows, remapped = embed_pool(triplets, args.audio_dir, heads, demucs_model, embedder, device, manifest_path)
 
     args.out_embeddings.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(emb_rows).to_parquet(args.out_embeddings)
