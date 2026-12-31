@@ -14,6 +14,8 @@ from eval.embed_triplets import ClapEmbedder, embed_pool_whole_mix
 from eval.triplet_accuracy import triplet_accuracy
 from pipeline.config import MODEL, PATHS, configure_for_colab
 from pipeline.mert_embed import MertEmbedder
+from training.triplet_cache import restore_rendered, save_rendered
+from training.triplet_render import render_multi_corpus_pool
 
 
 def main() -> None:
@@ -24,6 +26,20 @@ def main() -> None:
     triplets_dir = PATHS.data_dir / "triplets" / run_tag
     pool_path = triplets_dir / f"pool_{run_tag}.jsonl"
     audio_dir = Path(f"/content/_triplets_rendered/{run_tag}")
+
+    # Restore persisted WAVs from Drive, render only what is missing, then persist once.
+    tar_path = triplets_dir / "rendered_wavs.tar"
+    n_restored = restore_rendered(tar_path, audio_dir)
+    print(f"Restored {n_restored} members from {tar_path.name}")
+    corpora = drive_root.parent / "music_storage"
+    specs = {
+        "musdb": (corpora / "musdb18hq.zip", "train"),
+        "moisesdb": (corpora / "moisesdb.zip", "moisesdb/moisesdb_v0.1"),
+    }
+    ok, total = render_multi_corpus_pool(pool_path, specs, audio_dir)
+    print(f"Rendered {ok}/{total} triplets")
+    if n_restored == 0 or not tar_path.exists():
+        print(f"Persisted {save_rendered(audio_dir, tar_path)} triplets -> {tar_path}")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     triplets = [json.loads(line) for line in pool_path.open() if line.strip()]

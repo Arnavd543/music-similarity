@@ -110,6 +110,7 @@ Table~\ref{tab:triplets} and Figure~\ref{fig:benchmark} report triplet accuracy 
     \toprule
     \textbf{Model} & \textbf{Overall} & \textbf{Rhythm} & \textbf{Melody} & \textbf{Timbre} & \textbf{Easy/Med/Hard} & \textbf{MUSDB} & \textbf{MoisesDB} \\
     \midrule
+    Whole-Mix CLAP (no Demucs) & 0.6411 & 0.4233 & 0.7309 & 0.7651 & 0.702 / 0.644 / 0.571 & 0.6416 & 0.6409 \\
     Whole-Mix MERT (no Demucs) & 0.7158 & 0.4233 & 0.7751 & 0.9438 & 0.794 / 0.715 / 0.630 & 0.7123 & 0.7173 \\
     \midrule
     Stem-Routed MERT (Raw, no head) & 0.9630 & 0.9980 & 0.9980 & 0.8936 & 0.977 / 0.957 / 0.954 & 0.9498 & 0.9685 \\
@@ -128,7 +129,7 @@ Table~\ref{tab:triplets} and Figure~\ref{fig:benchmark} report triplet accuracy 
 
 Three findings stand out:
 \begin{enumerate}
-  \item \textbf{Whole-mix encoders are fooled by cross-factor negatives.} Frozen MERT applied to the mixed audio without stem separation scores only $71.6\%$ overall, and \emph{below chance on rhythm} ($42.3\%$) and $77.5\%$ on melody, because both positive and negative contain the anchor's recording. It still reaches $94.4\%$ on timbre, where the negative is an unrelated song (the same-recording shortcut), confirming that the shortcut is exactly what cross-factor negatives remove.
+  \item \textbf{Whole-mix encoders are fooled by cross-factor negatives.} Without stem separation, LAION CLAP scores $64.1\%$ overall and frozen MERT scores $71.6\%$ overall; \emph{both} fall below chance on cross-factor rhythm ($42.3\%$) and degrade monotonically with difficulty (CLAP: $70.2\% > 64.4\% > 57.1\%$; MERT: $79.4\% > 71.5\% > 63.0\%$), identically across \textsc{MUSDB18-HQ} and \textsc{MoisesDB}. Whole-mix MERT still reaches $94.4\%$ on timbre where the negative is an unrelated song, confirming that symmetric cross-factor negatives cleanly eliminate the same-recording shortcut.
   \item \textbf{Learned projection heads drive large timbre gains.} Raw stem-routed MERT scores $89.36\%$ on cross-section timbre (with monotonic difficulty degradation: easy $97.7\% >$ medium $95.7\% >$ hard $95.4\%$). InfoNCE heads lift timbre to $99.00\%$ ($+9.64$ pts) and Circle Loss heads reach $99.40\%$ ($+10.04$ pts), achieving the highest overall accuracy ($99.66\%$).
   \item \textbf{Architectural stem routing isolates cross-factor negatives.} Even before head projection, routing \textsc{HTDemucs} stems yields $99.80\%$ on cross-factor rhythm and melody triplets because stem separation strips out the complementary donor/anchor stems before MERT encoding.
 \end{enumerate}

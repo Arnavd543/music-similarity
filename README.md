@@ -62,6 +62,7 @@ for timbre:
 
 | Model | Overall | Rhythm (`xfac`) | Melody (`xfac`) | Timbre (`xsec`) | MUSDB / MoisesDB |
 |---|---:|---:|---:|---:|---:|
+| Whole-Mix CLAP (no Demucs, no head) | 0.6411 | 0.4233 | 0.7309 | 0.7651 | 0.6416 / 0.6409 |
 | Whole-Mix MERT (no Demucs, no head) | 0.7158 | 0.4233 | 0.7751 | 0.9438 | 0.7123 / 0.7173 |
 | Stem-Routed MERT (Raw, no head) | 0.9630 | 0.9980 | 0.9980 | 0.8936 | 0.9498 / 0.9685 |
 | Stem-Routed + InfoNCE Heads | 0.9953 | 0.9959 | **1.0000** | 0.9900 | 0.9932 / 0.9962 |
