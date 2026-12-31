@@ -73,16 +73,50 @@ def _query_batch(
     return hit_lists
 
 
+def _query_hubness(hits: list, exclude_pid: object, k: int) -> float:
+    """Mean top-k cosine similarity of the query to non-seed neighbors (r_T(q))."""
+    scores = [
+        float(h.score)
+        for h in hits
+        if getattr(h, "score", None) is not None
+        and (exclude_pid is None or h.id != exclude_pid)
+    ]
+    if not scores:
+        return 0.0
+    scores.sort(reverse=True)
+    top = scores[: min(k, len(scores))]
+    return sum(top) / len(top)
+
+
+def _apply_csls(
+    cos_sim: float,
+    q_rt: float,
+    payload: dict,
+    aspect: str,
+    use_csls: bool,
+) -> float:
+    """Apply CSLS(q, c) = 2*cos(q, c) - r_T(q) - r_T(c) when hubness is stamped."""
+    if not use_csls:
+        return cos_sim
+    r_t_map = payload.get("csls_r_t")
+    if isinstance(r_t_map, dict) and aspect in r_t_map:
+        return 2.0 * cos_sim - q_rt - float(r_t_map[aspect])
+    return cos_sim
+
+
 def weighted_fusion_search(
     client: QdrantClient,
     seed_vectors: dict[str, list[float]],
     weights: dict[str, float],
     top_k: int = 20,
     exclude_id: str | None = None,
+    normalize: str = "zscore",
+    use_csls: bool = True,
+    csls_k: int = 10,
 ) -> tuple[list[dict], float]:
     """Prefetch top candidates per aspect in one batched RPC, retrieve full
-    named vectors for the deduplicated union, and compute exact weighted
-    cosine fusion scores."""
+    named vectors for the deduplicated union, apply optional CSLS hubness
+    scaling and per-aspect z-score normalization, and compute weighted fusion."""
     start = time.perf_counter()
     active_aspects = [a for a in ASPECTS if weights.get(a, 0.0) > 0 and a in seed_vectors]
     if not active_aspects:
@@ -95,6 +129,7 @@ def weighted_fusion_search(
         aspect = active_aspects[0]
         w = weights[aspect]
         hits = _query_batch(client, seed_vectors, [aspect], prefetch_k, with_payload=True)[0]
+        q_rt = _query_hubness(hits, exclude_pid, csls_k)
         fused = []
         for hit in hits:
             payload = hit.payload or {}
@@ -102,9 +137,10 @@ def weighted_fusion_search(
             if exclude_id is not None and (track_id == exclude_id or hit.id == exclude_pid):
                 continue
             s = float(hit.score)
+            adj = _apply_csls(s, q_rt, payload, aspect, use_csls)
             fused.append({
                 "track_id": track_id,
-                "score": w * s,
+                "score": w * adj,
                 "per_aspect_score": {aspect: s},
                 "path": payload.get("path"),
                 "title": payload.get("title"),
@@ -115,6 +151,10 @@ def weighted_fusion_search(
         return fused[:top_k], latency_ms
 
     hit_lists = _query_batch(client, seed_vectors, active_aspects, prefetch_k, with_payload=False)
+    q_rt_map = {
+        a: _query_hubness(hits, exclude_pid, csls_k)
+        for a, hits in zip(active_aspects, hit_lists)
+    }
     seen_ids: set = set()
     candidate_ids: list = []
     for hits in hit_lists:
@@ -147,13 +187,14 @@ def weighted_fusion_search(
         denom = float(np.linalg.norm(sv))
         seed_norm[a] = sv / denom if denom > 0 else sv
 
-    fused = []
+    candidates: list[tuple[dict, dict[str, float]]] = []
     for p in retrieved:
         payload = p.payload or {}
         track_id = payload.get("track_id", str(p.id))
         if exclude_id is not None and track_id == exclude_id:
             continue
         per_aspect: dict[str, float] = {}
+        adjusted: dict[str, float] = {}
         if isinstance(p.vector, dict):
             for a in active_aspects:
                 cv_raw = p.vector.get(a)
@@ -161,16 +202,37 @@ def weighted_fusion_search(
                     continue
                 cv = np.asarray(cv_raw, dtype=np.float32)
                 c_norm = float(np.linalg.norm(cv))
-                per_aspect[a] = float(seed_norm[a] @ (cv / c_norm)) if c_norm > 0 else 0.0
-        total = sum(weights[a] * s for a, s in per_aspect.items())
-        fused.append({
-            "track_id": track_id,
-            "score": total,
-            "per_aspect_score": per_aspect,
-            "path": payload.get("path"),
-            "title": payload.get("title"),
-            "artist": payload.get("artist"),
-        })
+                cos_sim = float(seed_norm[a] @ (cv / c_norm)) if c_norm > 0 else 0.0
+                per_aspect[a] = cos_sim
+                adjusted[a] = _apply_csls(cos_sim, q_rt_map[a], payload, a, use_csls)
+        candidates.append((
+            {
+                "track_id": track_id,
+                "per_aspect_score": per_aspect,
+                "path": payload.get("path"),
+                "title": payload.get("title"),
+                "artist": payload.get("artist"),
+            },
+            adjusted,
+        ))
+
+    if normalize == "zscore" and len(candidates) > 2:
+        stats: dict[str, tuple[float, float] | None] = {}
+        for a in active_aspects:
+            vals = np.array([adj[a] for _, adj in candidates if a in adj], dtype=np.float64)
+            stats[a] = (float(vals.mean()), float(vals.std())) if vals.size > 2 else None
+        for _, adj in candidates:
+            for a in list(adj):
+                st = stats.get(a)
+                if st is None:
+                    continue
+                mean, std = st
+                adj[a] = (adj[a] - mean) / std if std > 1e-8 else 0.0
+
+    fused = []
+    for item, adj in candidates:
+        item["score"] = sum(weights[a] * s for a, s in adj.items())
+        fused.append(item)
 
     fused.sort(key=lambda r: -r["score"])
     latency_ms = (time.perf_counter() - start) * 1000
@@ -178,10 +240,20 @@ def weighted_fusion_search(
 
 
 def search_similar(
-    seed_track_id: str, weights: dict[str, float], top_k: int = 20
+    seed_track_id: str,
+    weights: dict[str, float],
+    top_k: int = 20,
+    normalize: str = "zscore",
+    use_csls: bool = True,
 ) -> tuple[list[dict], float]:
     client = get_client()
     seed_vectors = fetch_seed_vectors(client, seed_track_id)
     return weighted_fusion_search(
-        client, seed_vectors, weights, top_k=top_k, exclude_id=seed_track_id
+        client,
+        seed_vectors,
+        weights,
+        top_k=top_k,
+        exclude_id=seed_track_id,
+        normalize=normalize,
+        use_csls=use_csls,
     )

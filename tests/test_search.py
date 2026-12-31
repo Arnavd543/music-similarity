@@ -107,6 +107,7 @@ def test_multi_aspect_batches_dedups_chunks_and_omits_missing_vectors():
         {"rhythm": 0.5, "melody": 0.5},
         top_k=5,
         exclude_id=seed_id,
+        normalize="none",
     )
 
     assert len(client.batch_calls) == 1
@@ -121,6 +122,96 @@ def test_multi_aspect_batches_dedups_chunks_and_omits_missing_vectors():
     assert "t_599" in by_id
     assert "melody" not in by_id["t_599"]["per_aspect_score"]
     assert by_id["t_599"]["per_aspect_score"]["rhythm"] == pytest.approx(1.0 / np.sqrt(2), abs=1e-5)
+
+
+def test_zscore_balances_unequal_aspect_variances():
+    # Rhythm has wide spread (0.0 to 1.0); melody has tight spread (0.80 to 0.85).
+    # Candidate A wins rhythm moderately; Candidate B is the clear outlier on melody.
+    # Under raw cosine, wide rhythm variance dominates; under z-score, B wins.
+    retrieved = [
+        SimpleNamespace(
+            id=1,
+            vector={"rhythm": [0.7, np.sqrt(1 - 0.49)], "melody": [0.80, np.sqrt(1 - 0.64)]},
+            payload={"track_id": "A"},
+        ),
+        SimpleNamespace(
+            id=2,
+            vector={"rhythm": [0.6, np.sqrt(1 - 0.36)], "melody": [0.85, np.sqrt(1 - 0.7225)]},
+            payload={"track_id": "B"},
+        ),
+        SimpleNamespace(
+            id=3,
+            vector={"rhythm": [0.0, 1.0], "melody": [0.80, np.sqrt(1 - 0.64)]},
+            payload={"track_id": "C"},
+        ),
+        SimpleNamespace(
+            id=4,
+            vector={"rhythm": [0.1, np.sqrt(1 - 0.01)], "melody": [0.80, np.sqrt(1 - 0.64)]},
+            payload={"track_id": "D"},
+        ),
+    ]
+    hits = [SimpleNamespace(id=p.id, score=0.5) for p in retrieved]
+    client = _FakeBatchClient([hits, hits], retrieved)
+    seed = {"rhythm": [1.0, 0.0], "melody": [1.0, 0.0]}
+    weights = {"rhythm": 0.5, "melody": 0.5}
+
+    raw_results, _ = weighted_fusion_search(
+        client, seed, weights, top_k=4, normalize="none", use_csls=False
+    )
+    z_results, _ = weighted_fusion_search(
+        client, seed, weights, top_k=4, normalize="zscore", use_csls=False
+    )
+    assert raw_results[0]["track_id"] == "A"
+    assert z_results[0]["track_id"] == "B"
+
+
+def test_csls_demotes_hub_tracks():
+    # Hub track has slightly higher raw cosine (0.82 vs 0.80) but high r_T (0.95 vs 0.40).
+    hits = [
+        SimpleNamespace(
+            id=1, score=0.82, payload={"track_id": "hub", "csls_r_t": {"rhythm": 0.95}}
+        ),
+        SimpleNamespace(
+            id=2, score=0.80, payload={"track_id": "specific", "csls_r_t": {"rhythm": 0.40}}
+        ),
+    ]
+    client = _FakeBatchClient([hits], [])
+    seed = {"rhythm": [1.0, 0.0]}
+
+    no_csls, _ = weighted_fusion_search(client, seed, {"rhythm": 1.0}, top_k=2, use_csls=False)
+    with_csls, _ = weighted_fusion_search(client, seed, {"rhythm": 1.0}, top_k=2, use_csls=True)
+
+    assert [r["track_id"] for r in no_csls] == ["hub", "specific"]
+    assert [r["track_id"] for r in with_csls] == ["specific", "hub"]
+    # per_aspect_score remains raw cosine for UI display
+    assert with_csls[0]["per_aspect_score"]["rhythm"] == pytest.approx(0.80)
+
+
+def test_stamp_csls_hubness_end_to_end(monkeypatch):
+    from pipeline.csls import stamp_csls_hubness
+
+    monkeypatch.setattr(QDRANT, "collection", "test_csls")
+    client = QdrantClient(":memory:")
+    client.create_collection(
+        collection_name="test_csls",
+        vectors_config={
+            a: qmodels.VectorParams(size=2, distance=qmodels.Distance.COSINE)
+            for a in ASPECTS
+        },
+    )
+    client.upsert(
+        collection_name="test_csls",
+        points=[
+            qmodels.PointStruct(id=1, vector={"rhythm": [1.0, 0.0]}, payload={"track_id": "t1"}),
+            qmodels.PointStruct(id=2, vector={"rhythm": [0.99, 0.14]}, payload={"track_id": "t2"}),
+            qmodels.PointStruct(id=3, vector={"rhythm": [0.0, 1.0]}, payload={"track_id": "t3"}),
+        ],
+    )
+    updated = stamp_csls_hubness(client, k=1)
+    assert updated == 3
+    pts = {p.id: p.payload for p in client.retrieve("test_csls", ids=[1, 2, 3], with_payload=True)}
+    assert pts[1]["csls_r_t"]["rhythm"] > 0.98
+    assert pts[3]["csls_r_t"]["rhythm"] < 0.20
 
 
 def test_multi_aspect_end_to_end_with_in_memory_qdrant(monkeypatch):
