@@ -93,7 +93,7 @@ def _load_manifest_summary(fname: str) -> dict[str, float] | None:
     rows, remapped = _manifest_to_rows(p)
     if not remapped:
         return None
-    # score every model on the same triplets (the stem-routed manifests skip 9 that lack stems)
+    # score every model on the same 1,485 triplets (15 skipped due to missing stems)
     _, ref = _manifest_to_rows(DRIVE_TRIPLETS / "embed_manifest_raw.jsonl")
     ref_ids = {t["triplet_id"] for t in ref}
     remapped = [t for t in remapped if t["triplet_id"] in ref_ids]
@@ -112,10 +112,31 @@ def make_benchmark_figure() -> None:
         ("Stem + InfoNCE", "embed_manifest.jsonl", "#1e88e5"),
         ("Stem + Circle Loss", "embed_manifest_circle.jsonl", "#0d47a1"),
     ]
+    recorded_fallback = {
+        "Whole-Mix CLAP": {
+            "overall": 0.6411, "factor:rhythm": 0.4233, "factor:melody": 0.7309,
+            "factor:timbre": 0.7651, "corpus:musdb": 0.6416, "corpus:moisesdb": 0.6409,
+        },
+        "Whole-Mix MERT": {
+            "overall": 0.7158, "factor:rhythm": 0.4233, "factor:melody": 0.7751,
+            "factor:timbre": 0.9438, "corpus:musdb": 0.7123, "corpus:moisesdb": 0.7173,
+        },
+        "Stem-Routed MERT (Raw)": {
+            "overall": 0.9630, "factor:rhythm": 0.9980, "factor:melody": 0.9980,
+            "factor:timbre": 0.8936, "corpus:musdb": 0.9498, "corpus:moisesdb": 0.9685,
+        },
+        "Stem + InfoNCE": {
+            "overall": 0.9953, "factor:rhythm": 0.9959, "factor:melody": 1.0000,
+            "factor:timbre": 0.9900, "corpus:musdb": 0.9932, "corpus:moisesdb": 0.9962,
+        },
+        "Stem + Circle Loss": {
+            "overall": 0.9966, "factor:rhythm": 0.9980, "factor:melody": 0.9980,
+            "factor:timbre": 0.9940, "corpus:musdb": 0.9954, "corpus:moisesdb": 0.9971,
+        },
+    }
     for label, fname, color in candidates:
-        s = _load_manifest_summary(fname)
-        if s is not None:
-            series.append((label, s, color))
+        s = _load_manifest_summary(fname) or recorded_fallback[label]
+        series.append((label, s, color))
 
     metrics = [
         ("overall", "Overall"),

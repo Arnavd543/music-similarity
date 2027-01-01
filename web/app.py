@@ -46,6 +46,9 @@ with st.sidebar:
     manual_id = st.text_input("...or seed by track ID (e.g. an uploaded song)", value="")
     if manual_id.strip():
         seed_track_id = manual_id.strip()
+    elif not seed_track_id and st.session_state.get("uploaded_seed_track_id"):
+        seed_track_id = st.session_state["uploaded_seed_track_id"]
+        st.caption(f"Using uploaded seed: `{seed_track_id}`")
     user_id = st.text_input("User ID (optional, for personalized weights)", value="")
 
     st.header("Similarity axes")
@@ -59,7 +62,7 @@ with st.sidebar:
     search_clicked = st.button("Search", type="primary")
 
 st.subheader("Upload your own song")
-uploaded = st.file_uploader("MP3/WAV", type=["mp3", "wav"])
+uploaded = st.file_uploader("Audio file", type=["mp3", "wav", "flac", "ogg", "m4a"])
 if uploaded is not None and st.button("Process upload"):
     try:
         resp = requests.post(
@@ -90,7 +93,9 @@ if "upload_job_id" in st.session_state and st.button("Check upload status"):
     else:
         st.json(status)
         if status["status"] == "done":
+            st.session_state["uploaded_seed_track_id"] = status["track_id"]
             seed_track_id = status["track_id"]
+            st.success(f"Indexed as `{seed_track_id}` — ready to search.")
 
 if search_clicked and seed_track_id:
     payload = {

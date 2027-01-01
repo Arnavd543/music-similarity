@@ -94,14 +94,34 @@ def _apply_csls(
     payload: dict,
     aspect: str,
     use_csls: bool,
+    fallback_rt: float | None = None,
 ) -> float:
-    """Apply CSLS(q, c) = 2*cos(q, c) - r_T(q) - r_T(c) when hubness is stamped."""
+    """Apply CSLS(q, c) = 2*cos(q, c) - r_T(q) - r_T(c) when hubness is stamped.
+
+    When some candidates in a pool carry `csls_r_t` and others (e.g. fresh
+    uploads) do not, pass `fallback_rt` (the pool mean r_T) so unstamped tracks
+    stay on the CSLS scale instead of getting an artificial raw-cosine boost.
+    """
     if not use_csls:
         return cos_sim
     r_t_map = payload.get("csls_r_t")
     if isinstance(r_t_map, dict) and aspect in r_t_map:
         return 2.0 * cos_sim - q_rt - float(r_t_map[aspect])
+    if fallback_rt is not None:
+        return 2.0 * cos_sim - q_rt - fallback_rt
     return cos_sim
+
+
+def _pool_fallback_rt(payloads: list[dict], aspect: str, use_csls: bool) -> float | None:
+    """Mean stamped r_T for `aspect` across the pool, or None if no candidate is stamped."""
+    if not use_csls:
+        return None
+    vals = [
+        float(p["csls_r_t"][aspect])
+        for p in payloads
+        if isinstance(p.get("csls_r_t"), dict) and aspect in p["csls_r_t"]
+    ]
+    return (sum(vals) / len(vals)) if vals else None
 
 
 def weighted_fusion_search(
@@ -130,14 +150,18 @@ def weighted_fusion_search(
         w = weights[aspect]
         hits = _query_batch(client, seed_vectors, [aspect], prefetch_k, with_payload=True)[0]
         q_rt = _query_hubness(hits, exclude_pid, csls_k)
-        fused = []
+        kept_hits = []
         for hit in hits:
             payload = hit.payload or {}
             track_id = payload.get("track_id", str(hit.id))
             if exclude_id is not None and (track_id == exclude_id or hit.id == exclude_pid):
                 continue
+            kept_hits.append((hit, payload, track_id))
+        fallback_rt = _pool_fallback_rt([pl for _, pl, _ in kept_hits], aspect, use_csls)
+        fused = []
+        for hit, payload, track_id in kept_hits:
             s = float(hit.score)
-            adj = _apply_csls(s, q_rt, payload, aspect, use_csls)
+            adj = _apply_csls(s, q_rt, payload, aspect, use_csls, fallback_rt=fallback_rt)
             fused.append({
                 "track_id": track_id,
                 "score": w * adj,
@@ -187,12 +211,21 @@ def weighted_fusion_search(
         denom = float(np.linalg.norm(sv))
         seed_norm[a] = sv / denom if denom > 0 else sv
 
-    candidates: list[tuple[dict, dict[str, float]]] = []
+    kept_points = []
     for p in retrieved:
         payload = p.payload or {}
         track_id = payload.get("track_id", str(p.id))
         if exclude_id is not None and track_id == exclude_id:
             continue
+        kept_points.append((p, payload, track_id))
+
+    fallback_rt_map = {
+        a: _pool_fallback_rt([pl for _, pl, _ in kept_points], a, use_csls)
+        for a in active_aspects
+    }
+
+    candidates: list[tuple[dict, dict[str, float]]] = []
+    for p, payload, track_id in kept_points:
         per_aspect: dict[str, float] = {}
         adjusted: dict[str, float] = {}
         if isinstance(p.vector, dict):
@@ -204,7 +237,9 @@ def weighted_fusion_search(
                 c_norm = float(np.linalg.norm(cv))
                 cos_sim = float(seed_norm[a] @ (cv / c_norm)) if c_norm > 0 else 0.0
                 per_aspect[a] = cos_sim
-                adjusted[a] = _apply_csls(cos_sim, q_rt_map[a], payload, a, use_csls)
+                adjusted[a] = _apply_csls(
+                    cos_sim, q_rt_map[a], payload, a, use_csls, fallback_rt=fallback_rt_map[a]
+                )
         candidates.append((
             {
                 "track_id": track_id,
@@ -217,17 +252,26 @@ def weighted_fusion_search(
         ))
 
     if normalize == "zscore" and len(candidates) > 2:
-        stats: dict[str, tuple[float, float] | None] = {}
+        min_z: dict[str, float] = {}
         for a in active_aspects:
             vals = np.array([adj[a] for _, adj in candidates if a in adj], dtype=np.float64)
-            stats[a] = (float(vals.mean()), float(vals.std())) if vals.size > 2 else None
+            if vals.size > 1:
+                mean, std = float(vals.mean()), float(vals.std())
+                z_vals = (vals - mean) / std if std > 1e-8 else np.zeros_like(vals)
+                min_z[a] = float(z_vals.min())
+                for _, adj in candidates:
+                    if a in adj:
+                        adj[a] = (adj[a] - mean) / std if std > 1e-8 else 0.0
+            else:
+                min_z[a] = 0.0
+                for _, adj in candidates:
+                    if a in adj:
+                        adj[a] = 0.0
+        # Missing active aspects get the pool minimum z-score instead of 0.0 (mean)
         for _, adj in candidates:
-            for a in list(adj):
-                st = stats.get(a)
-                if st is None:
-                    continue
-                mean, std = st
-                adj[a] = (adj[a] - mean) / std if std > 1e-8 else 0.0
+            for a in active_aspects:
+                if a not in adj:
+                    adj[a] = min_z[a]
 
     fused = []
     for item, adj in candidates:

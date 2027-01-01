@@ -214,6 +214,64 @@ def test_stamp_csls_hubness_end_to_end(monkeypatch):
     assert pts[3]["csls_r_t"]["rhythm"] < 0.20
 
 
+def test_zscore_missing_aspect_does_not_beat_negative_z():
+    # Candidate missing melody should receive the pool's minimum z-score on melody,
+    # not 0.0 (which would beat a candidate with a below-mean melody match).
+    retrieved = [
+        SimpleNamespace(
+            id=1,
+            vector={"rhythm": [0.8, 0.6], "melody": [1.0, 0.0]},
+            payload={"track_id": "strong_both"},
+        ),
+        SimpleNamespace(
+            id=2,
+            vector={"rhythm": [0.8, 0.6], "melody": [0.6, 0.8]},
+            payload={"track_id": "mid_melody"},
+        ),
+        SimpleNamespace(
+            id=3,
+            vector={"rhythm": [0.8, 0.6], "melody": [0.2, np.sqrt(1 - 0.04)]},
+            payload={"track_id": "weak_melody"},
+        ),
+        SimpleNamespace(
+            id=4,
+            vector={"rhythm": [0.8, 0.6]},  # missing melody
+            payload={"track_id": "missing_melody"},
+        ),
+    ]
+    hits = [SimpleNamespace(id=p.id, score=0.5) for p in retrieved]
+    client = _FakeBatchClient([hits, hits], retrieved)
+    res, _ = weighted_fusion_search(
+        client,
+        {"rhythm": [1.0, 0.0], "melody": [1.0, 0.0]},
+        {"rhythm": 0.5, "melody": 0.5},
+        top_k=4,
+        normalize="zscore",
+        use_csls=False,
+    )
+    by_id = {r["track_id"]: r["score"] for r in res}
+    assert by_id["missing_melody"] <= by_id["weak_melody"] + 1e-9
+    assert by_id["missing_melody"] < by_id["mid_melody"]
+
+
+def test_csls_mixed_pool_unstamped_candidate_not_artificially_boosted():
+    # Stamped catalog track has higher raw cosine (0.90) than an unstamped uploaded track (0.70).
+    # Unstamped track must use the pool fallback r_T rather than raw cosine.
+    hits = [
+        SimpleNamespace(
+            id=1, score=0.90, payload={"track_id": "catalog", "csls_r_t": {"rhythm": 0.70}}
+        ),
+        SimpleNamespace(
+            id=2, score=0.70, payload={"track_id": "uploaded"}  # no csls_r_t
+        ),
+    ]
+    client = _FakeBatchClient([hits], [])
+    res, _ = weighted_fusion_search(
+        client, {"rhythm": [1.0, 0.0]}, {"rhythm": 1.0}, top_k=2, use_csls=True
+    )
+    assert [r["track_id"] for r in res] == ["catalog", "uploaded"]
+
+
 def test_multi_aspect_end_to_end_with_in_memory_qdrant(monkeypatch):
     monkeypatch.setattr(QDRANT, "collection", "test_tracks")
     client = QdrantClient(":memory:")

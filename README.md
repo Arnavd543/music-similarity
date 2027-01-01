@@ -12,7 +12,7 @@ full 16-week phase plan, budget, and risk analysis this scaffold implements.
 
 ## Results (v1 — July 2026 Colab run)
 
-**Pipeline scale:** 4,870 MTG-Jamendo tracks (30s excerpts) through Demucs
+**Pipeline scale:** 4,869 MTG-Jamendo tracks (30s excerpts) through Demucs
 htdemucs + frozen MERT-v1-95M at 4.5s/track on a T4; 1,469 pair-tracks with
 cross-section positives at 7.45s/track; four aspect heads trained
 contrastively (InfoNCE, in-batch negatives). End-to-end weighted 5-axis

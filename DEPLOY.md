@@ -18,27 +18,25 @@ upload path. Each step is independently testable.
    ```
    Note: restart the Python session first so `pipeline.config.QDRANT` re-reads
    the env vars.
-3. Sanity check: `client.count("tracks")` should report ~4,870.
+3. Enrich payloads once (track/artist names + CSLS hubness terms):
+   ```bash
+   python -m pipeline.track_names
+   python -m pipeline.csls --k 10
+   ```
+4. Sanity check: `client.count("tracks")` should report `4,869`.
 
 ## 2. API (FastAPI) — Render / Railway / Fly.io free tier (~1 hr)
 
 The pure-search deployment needs **no GPU and no torch** — `api/main.py`
 defers all heavy imports into the upload worker path.
 
-1. Dockerfile (put in repo root):
-   ```dockerfile
-   FROM python:3.12-slim
-   WORKDIR /app
-   COPY pipeline/ pipeline/  api/ api/  training/ training/
-   RUN pip install --no-cache-dir fastapi "uvicorn[standard]" qdrant-client numpy pandas scikit-learn pydantic
-   ENV QDRANT_URL="" QDRANT_API_KEY=""
-   CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
-   ```
-   (training/ is needed only for `personalization.py` + `aspect_heads` import
-   chain; torch isn't imported unless /upload is hit.)
-2. Set `QDRANT_URL` / `QDRANT_API_KEY` as secrets on the host.
+1. Build from the root `Dockerfile` (installs FastAPI, `python-multipart`,
+   `uvicorn`, `qdrant-client`, `numpy`, `scikit-learn`, `pydantic`, `modal` —
+   no `torch` or `pandas`).
+2. Set `QDRANT_URL` / `QDRANT_API_KEY` (and `MS_UPLOAD_TOKEN` + `USE_MODAL_UPLOAD=1`
+   if enabling uploads) as secrets on the host.
 3. Smoke test: `curl https://<api>/health`, then a `POST /search` with a known
-   seed_track_id. Check `GET /metrics` after a few queries.
+   `seed_track_id`. Check `GET /metrics` after a few queries.
 
 ## 3. Frontend (Streamlit Community Cloud, free) (~30 min)
 
@@ -57,9 +55,10 @@ into a Modal function:
   `@app.function(gpu="T4", image=<image with torch+demucs+transformers>)`
   that takes audio bytes, runs Demucs → MERT → heads (checkpoints baked into
   the image or pulled from a volume), and upserts to Qdrant Cloud.
-- `api/main.py`'s `/upload` then calls `modal.Function.lookup(...).spawn(...)`
+- `api/main.py`'s `/upload` then calls `modal.Function.from_name(...).spawn(...)`
   instead of `background_tasks.add_task`, and `/upload/{job_id}` polls the
-  Modal call.
+  Modal call (requires `MS_UPLOAD_TOKEN` to be set alongside `USE_MODAL_UPLOAD=1`,
+  otherwise `/upload` fails closed with HTTP 503).
 - Cost: ~30s of T4 per upload ≈ half a cent; per-second billing, no idle cost.
 
 ## 5. Ops polish checklist (the resume bullets)
@@ -75,5 +74,6 @@ into a Modal function:
 
 ## Secrets hygiene
 
-Env vars only (`QDRANT_URL`, `QDRANT_API_KEY`, `MS_API_BASE`). Nothing in
-git, nothing in notebook cells — Colab Secrets for the notebook side.
+Env vars only (`QDRANT_URL`, `QDRANT_API_KEY`, `MS_API_BASE`, `MS_UPLOAD_TOKEN`,
+`USE_MODAL_UPLOAD`). Nothing in git, nothing in notebook cells — Colab Secrets
+for the notebook side.
